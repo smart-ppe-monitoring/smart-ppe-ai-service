@@ -15,6 +15,7 @@ Chạy (từ thư mục gốc video-intelligence):
     python -m test-ui.server
     → mở http://127.0.0.1:8000
 """
+import hmac
 import json
 import logging
 import os
@@ -103,12 +104,93 @@ JOB_EXECUTOR = ThreadPoolExecutor(max_workers=MAX_CONCURRENT_JOBS, thread_name_p
 TEST_UI_ALLOWED_HOSTS = [
     h.strip() for h in os.getenv("TEST_UI_ALLOWED_HOSTS", "127.0.0.1,localhost").split(",") if h.strip()
 ]
+TEST_UI_ARTIFACT_MAX_AGE_HOURS = float(os.getenv("TEST_UI_ARTIFACT_MAX_AGE_HOURS", "24"))
+TEST_UI_MAX_JOBS = int(os.getenv("TEST_UI_MAX_JOBS", "50"))
+
+
+def _is_test_ui_auth_enforced() -> bool:
+    flag = os.getenv("TEST_UI_ENFORCE_AUTH", "").strip().lower()
+    if flag in ("1", "true", "yes"):
+        return True
+    if flag in ("0", "false", "no"):
+        return False
+    return bool(os.getenv("TEST_UI_AUTH_TOKEN", "").strip())
+
+
+def _cleanup_old_artifacts(
+    max_age_hours: Optional[float] = None,
+    max_jobs: Optional[int] = None,
+) -> dict[str, int]:
+    """Dọn dẹp upload và kết quả job cũ để ngăn tràn dung lượng ổ đĩa."""
+    age_limit_s = max(
+        0.0,
+        float(TEST_UI_ARTIFACT_MAX_AGE_HOURS if max_age_hours is None else max_age_hours) * 3600.0,
+    )
+    job_cap = max(1, int(TEST_UI_MAX_JOBS if max_jobs is None else max_jobs))
+    now = time.time()
+    removed_results = 0
+    removed_uploads = 0
+
+    with JOBS_LOCK:
+        active_processing = {
+            jid for jid, info in JOBS.items()
+            if isinstance(info, dict) and info.get("status") == "processing"
+        }
+
+    job_dirs: list[tuple[float, Path]] = []
+    if RESULT_DIR.exists():
+        for entry in RESULT_DIR.iterdir():
+            if not entry.is_dir():
+                continue
+            if entry.name in active_processing:
+                continue
+            try:
+                mtime = entry.stat().st_mtime
+            except OSError:
+                continue
+            job_dirs.append((mtime, entry))
+
+    job_dirs.sort(key=lambda item: item[0], reverse=True)
+    to_prune: set[Path] = set()
+    for idx, (mtime, d_path) in enumerate(job_dirs):
+        if idx >= job_cap or (age_limit_s >= 0 and (now - mtime) > age_limit_s):
+            to_prune.add(d_path)
+
+    for d_path in to_prune:
+        shutil.rmtree(d_path, ignore_errors=True)
+        removed_results += 1
+        with JOBS_LOCK:
+            JOBS.pop(d_path.name, None)
+
+    if UPLOAD_DIR.exists():
+        for f_entry in UPLOAD_DIR.iterdir():
+            if not f_entry.is_file():
+                continue
+            if f_entry.stem in active_processing:
+                continue
+            try:
+                f_mtime = f_entry.stat().st_mtime
+            except OSError:
+                continue
+            has_kept_job = (RESULT_DIR / f_entry.stem).exists()
+            if (age_limit_s >= 0 and (now - f_mtime) > age_limit_s) or not has_kept_job:
+                try:
+                    f_entry.unlink(missing_ok=True)
+                    removed_uploads += 1
+                except OSError:
+                    pass
+
+    return {"removed_results": removed_results, "removed_uploads": removed_uploads}
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Quản lý vòng đời server: làm nóng trước YOLO model khi khởi động và dọn dẹp khi tắt."""
     if not os.getenv("PYTEST_CURRENT_TEST"):
+        try:
+            _cleanup_old_artifacts()
+        except Exception as exc:
+            logger.warning("Startup artifact cleanup skipped: %s", exc)
         rec_model = MODELS_DIR / "yolo11s_joint_phase3.pt"
         target = str(rec_model) if rec_model.exists() else config.YOLO_MODEL_PATH
         threading.Thread(target=preload_detector, args=(target,), daemon=True, name="model-prewarm").start()
@@ -152,7 +234,40 @@ class StudioApiPrefixMiddleware:
         await self.app(scope, receive, send)
 
 
+class TestUiAuthMiddleware:
+    """Opt-in bearer / token auth gate cho Test-UI API (bật qua TEST_UI_ENFORCE_AUTH=true)."""
+
+    def __init__(self, app_asgi):
+        self.app = app_asgi
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") == "http" and _is_test_ui_auth_enforced():
+            path = scope.get("path", "")
+            if path.startswith("/api/") and path != "/api/health":
+                expected = os.getenv("TEST_UI_AUTH_TOKEN", "").strip()
+                headers = {
+                    k.decode("latin-1").lower(): v.decode("latin-1")
+                    for k, v in scope.get("headers", [])
+                }
+                if not expected:
+                    resp = JSONResponse({"detail": "TEST_UI_AUTH_TOKEN chưa được cấu hình"}, status_code=503)
+                    await resp(scope, receive, send)
+                    return
+                auth_header = headers.get("authorization", "")
+                provided = (
+                    auth_header[7:].strip()
+                    if auth_header.lower().startswith("bearer ")
+                    else headers.get("x-test-ui-token", "").strip()
+                )
+                if not provided or not hmac.compare_digest(provided, expected):
+                    resp = JSONResponse({"detail": "Xác thực Test-UI không hợp lệ"}, status_code=401)
+                    await resp(scope, receive, send)
+                    return
+        await self.app(scope, receive, send)
+
+
 logger = logging.getLogger("test_ui_server")
+app.add_middleware(TestUiAuthMiddleware)
 app.add_middleware(StudioApiPrefixMiddleware)
 app.add_middleware(TrustedHostMiddleware, allowed_hosts=TEST_UI_ALLOWED_HOSTS)
 
@@ -478,6 +593,10 @@ async def upload(file: UploadFile = File(...)):
     _job_paths(job_id)["dir"].mkdir(parents=True, exist_ok=True)
     with JOBS_LOCK:
         JOBS[job_id] = {"status": "uploaded", "progress": 0.0, "source": file.filename}
+    try:
+        _cleanup_old_artifacts()
+    except Exception:
+        pass
     return {"job_id": job_id}
 
 

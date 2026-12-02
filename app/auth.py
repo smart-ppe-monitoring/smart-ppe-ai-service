@@ -357,6 +357,10 @@ def verify_jwt_token(token: str) -> dict[str, Any]:
     if isinstance(nbf, (int, float)) and not isinstance(nbf, bool) and now < float(nbf):
         raise HTTPException(401, "Token xác thực chưa có hiệu lực")
 
+    token_type = payload.get("type")
+    if isinstance(token_type, str) and token_type.strip().upper() in ("TEMP", "2FA_VERIFICATION"):
+        raise HTTPException(401, "Token tạm thời không có quyền truy cập API nghiệp vụ")
+
     purpose = payload.get("purpose")
     if purpose is not None and purpose != "ACCESS":
         raise HTTPException(401, "Token không có quyền truy cập API nghiệp vụ")

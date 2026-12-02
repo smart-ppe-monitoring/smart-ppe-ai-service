@@ -43,15 +43,36 @@ from app.video.video_reader import mask_source
 logger = logging.getLogger("live_sync")
 
 
+def _normalize_polygon_list(raw: Any) -> List[Any]:
+    if not raw or not isinstance(raw, list):
+        return []
+    if len(raw) >= 3 and isinstance(raw[0], dict) and "x" in raw[0]:
+        return [raw]
+    polygons: List[Any] = []
+    for item in raw:
+        if isinstance(item, list) and len(item) >= 3:
+            polygons.append(item)
+        elif isinstance(item, dict):
+            if item.get("enabled") is False:
+                continue
+            pts = (
+                item.get("polygon")
+                or item.get("points")
+                or item.get("coordinates")
+                or item.get("vertices")
+            )
+            if isinstance(pts, list) and len(pts) >= 3:
+                polygons.append(pts)
+    return polygons
+
+
 def _extract_roi_polygons_from_config(cfg: Optional[dict]) -> Optional[List[Any]]:
     if not isinstance(cfg, dict):
         return None
-    raw_roi = cfg.get("roiPolygon")
-    if not raw_roi or not isinstance(raw_roi, list):
-        return None
-    if len(raw_roi) >= 3 and isinstance(raw_roi[0], dict) and "x" in raw_roi[0]:
-        return [raw_roi]
-    return raw_roi
+    polygons: List[Any] = []
+    polygons.extend(_normalize_polygon_list(cfg.get("roiPolygon")))
+    polygons.extend(_normalize_polygon_list(cfg.get("restrictedAreas")))
+    return polygons or None
 
 
 def _resolve_safe_local_model_path(
@@ -536,7 +557,7 @@ class CameraSyncManager:
                         self.manager.get_max_sessions(),
                     )
                 except Exception as exc:
-                    logger.error("[%s] Failed starting synced camera: %s", code, exc)
+                    logger.error("[%s] Failed starting synced camera: %s", code, mask_source(str(exc)))
 
             self.last_sync_at = now_iso
             self.last_sync_ok = True
@@ -555,7 +576,7 @@ class CameraSyncManager:
             try:
                 self.sync_once()
             except Exception as exc:
-                logger.error("Unexpected error in CameraSyncManager loop: %s", exc)
+                logger.error("Unexpected error in CameraSyncManager loop: %s", mask_source(str(exc)))
             if (
                 self.enable_reporting_sync
                 and self.telemetry_enabled

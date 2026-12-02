@@ -8,6 +8,7 @@ import math
 from typing import Any, Optional
 import httpx
 from app import config
+from app.video.video_reader import mask_source
 from app.constants import (
     HTTP_REPORTING_INTERNAL_ACTIVE_MODEL,
     HTTP_REPORTING_INTERNAL_TELEMETRY,
@@ -141,7 +142,7 @@ async def fetch_system_default_rules() -> SafetyRulesConfig:
                 return _parse_safety_rules_payload(data)
             return _FALLBACK
     except Exception as exc:
-        logger.warning("Failed to fetch safety rules from Site Service (%s). Using fallback defaults.", exc)
+        logger.warning("Failed to fetch safety rules from Site Service (%s). Using fallback defaults.", mask_source(str(exc)))
         return _FALLBACK
 
 
@@ -166,7 +167,7 @@ async def fetch_effective_rules(camera_id: str, site_id: str) -> SafetyRulesConf
                 return _parse_safety_rules_payload(data)
             return _FALLBACK
     except Exception as exc:
-        logger.warning("Effective rules fetch failed (%s). Falling back to system default.", exc)
+        logger.warning("Effective rules fetch failed (%s). Falling back to system default.", mask_source(str(exc)))
         return await fetch_system_default_rules()
 
 
@@ -198,7 +199,7 @@ def fetch_effective_rules_sync(
                 return None
             return _parse_safety_rules_payload(data)
     except Exception as exc:
-        logger.debug("Sync effective safety rules fetch skipped (%s): %s", camera_id or site_id, exc)
+        logger.debug("Sync effective safety rules fetch skipped (%s): %s", camera_id or site_id, mask_source(str(exc)))
         return None
 
 
@@ -224,7 +225,7 @@ def check_internal_camera_exists_sync(
                 return False
             return None
     except Exception as exc:
-        logger.debug("Camera existence check skipped (%s): %s", code or camera_id, exc)
+        logger.debug("Camera existence check skipped (%s): %s", code or camera_id, mask_source(str(exc)))
         return None
 
 
@@ -244,7 +245,7 @@ def fetch_internal_active_streams_sync(status: str = "ONLINE") -> Optional[list[
             data = payload.get("data") if isinstance(payload, dict) else None
             return data if isinstance(data, list) else []
     except Exception as exc:
-        logger.warning("Failed to fetch internal active streams from Camera Service: %s", exc)
+        logger.warning("Failed to fetch internal active streams from Camera Service: %s", mask_source(str(exc)))
         return None
 
 
@@ -268,7 +269,7 @@ def lookup_internal_camera_sync(camera_id: Optional[str] = None, code: Optional[
             data = payload.get("data") if isinstance(payload, dict) else None
             return data if isinstance(data, dict) else None
     except Exception as exc:
-        logger.warning("Failed internal camera lookup (%s): %s", code or camera_id, exc)
+        logger.warning("Failed internal camera lookup (%s): %s", code or camera_id, mask_source(str(exc)))
         return None
 
 
@@ -383,5 +384,5 @@ def push_ai_performance_telemetry_sync(payload: dict[str, Any]) -> bool:
             )
             return False
     except Exception as exc:
-        logger.debug("Reporting telemetry push skipped for camera %s (%s)", camera_id, exc)
+        logger.debug("Reporting telemetry push skipped for camera %s (%s)", camera_id, mask_source(str(exc)))
         return False

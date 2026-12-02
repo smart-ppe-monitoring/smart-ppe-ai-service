@@ -22,6 +22,7 @@ from pathlib import Path
 import re
 import threading
 import time
+import traceback
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
 
@@ -99,8 +100,11 @@ def _acquire_detector(model_path: str, conf: float, device: str, imgsz: int) -> 
 
     norm_key = str(Path(model_path).resolve()) if model_path else str(config.YOLO_MODEL_PATH)
     with _DETECTOR_POOL_LOCK:
-        for key, det, use_lock in _DETECTOR_POOL:
+        for idx, (key, det, use_lock) in enumerate(_DETECTOR_POOL):
             if key == norm_key and use_lock.acquire(blocking=False):
+                # Promote hit to MRU tail for LRU eviction
+                _DETECTOR_POOL.pop(idx)
+                _DETECTOR_POOL.append((key, det, use_lock))
                 det.conf = conf
                 det.imgsz = imgsz
                 det.reset_tracker()
@@ -111,6 +115,16 @@ def _acquire_detector(model_path: str, conf: float, device: str, imgsz: int) -> 
     use_lock = threading.Lock()
     use_lock.acquire()
     with _DETECTOR_POOL_LOCK:
+        while len(_DETECTOR_POOL) >= _DETECTOR_POOL_CAP:
+            evict_idx = None
+            for idx, (_k, _d, candidate_lock) in enumerate(_DETECTOR_POOL):
+                if candidate_lock.acquire(blocking=False):
+                    candidate_lock.release()
+                    evict_idx = idx
+                    break
+            if evict_idx is None:
+                break
+            _DETECTOR_POOL.pop(evict_idx)
         if len(_DETECTOR_POOL) < _DETECTOR_POOL_CAP:
             _DETECTOR_POOL.append((norm_key, det, use_lock))
     return det, use_lock
@@ -393,6 +407,9 @@ class LiveStreamSession:
             if target_fps is not None:
                 self.target_fps = max(1.0, min(60.0, float(target_fps)))
                 self.metrics["target_fps"] = self.target_fps
+                if ai_fps is None and self.ai_fps > self.target_fps:
+                    self.ai_fps = self.target_fps
+                    self.metrics["ai_fps"] = self.ai_fps
             if ai_fps is not None:
                 self.ai_fps = max(1.0, min(self.target_fps, float(ai_fps)))
                 self.metrics["ai_fps"] = self.ai_fps
@@ -439,6 +456,35 @@ class LiveStreamSession:
         )
         self._thread.start()
 
+    def _shutdown_evidence_executor(self, timeout_s: float = 1.5) -> None:
+        """Giải phóng ThreadPoolExecutor có giới hạn thời gian chờ để không rò rỉ hoặc treo tắt phiên."""
+        executor = getattr(self, "_evidence_executor", None)
+        if executor is None:
+            return
+
+        def _wait_shutdown() -> None:
+            try:
+                executor.shutdown(wait=True, cancel_futures=True)
+            except TypeError:
+                executor.shutdown(wait=True)
+            except Exception:
+                pass
+
+        try:
+            drain_thread = threading.Thread(target=_wait_shutdown, daemon=True)
+            drain_thread.start()
+            drain_thread.join(timeout=max(0.1, float(timeout_s)))
+            if drain_thread.is_alive():
+                try:
+                    executor.shutdown(wait=False, cancel_futures=True)
+                except TypeError:
+                    executor.shutdown(wait=False)
+        except Exception:
+            try:
+                executor.shutdown(wait=False)
+            except Exception:
+                pass
+
     def stop(self):
         """Dừng phiên và giải phóng toàn bộ tài nguyên."""
         self._stop_requested.set()
@@ -451,7 +497,7 @@ class LiveStreamSession:
             self._thread.join(timeout=3.0)
         if self._ai_thread and self._ai_thread.is_alive():
             self._ai_thread.join(timeout=2.0)
-        self._evidence_executor.shutdown(wait=False)
+        self._shutdown_evidence_executor()
         self.status = "stopped"
         logger.info("[%s] LiveStreamSession stopped cleanly", self.camera_id)
 
@@ -710,7 +756,7 @@ class LiveStreamSession:
                 self.camera_id, ev.person_track_id, ev.violation_type, method, e2e_latency,
             )
         except Exception as e:
-            logger.error("[%s] Error in background evidence dispatch: %s", self.camera_id, e)
+            logger.error("[%s] Error in background evidence dispatch: %s", self.camera_id, mask_source(str(e)))
 
     def _record_violation(
         self,
@@ -991,7 +1037,7 @@ class LiveStreamSession:
                 try:
                     self._process_ai_step(f_num, f_img, t_s, detector, confirmation, dedup, ai_fps_window)
                 except Exception as e:
-                    logger.error("[%s] Error in AI worker step: %s", self.camera_id, e)
+                    logger.error("[%s] Error in AI worker step: %s", self.camera_id, mask_source(str(e)))
 
     def _encode_and_publish_frame(self, raw_frame: np.ndarray, fps_window: List[float]) -> None:
         """Vẽ overlay (bbox mới nhất + ROI + HUD), nén JPEG và phát tới mọi client MJPEG."""
@@ -1115,7 +1161,7 @@ class LiveStreamSession:
                     self.status = "error"
                     fatal_error = True
                     self.error_message = mask_source(str(e))
-                    logger.error("[%s] Failed to load detector: %s", self.camera_id, e)
+                    logger.error("[%s] Failed to load detector: %s", self.camera_id, mask_source(str(e)))
                     break
 
                 reconnect_attempt = 0
@@ -1273,13 +1319,15 @@ class LiveStreamSession:
             fatal_error = True
             self.status = "error"
             self.error_message = mask_source(f"{type(e).__name__}: {e}")
-            logger.error("[%s] Unhandled exception in live loop: %s", self.camera_id, e, exc_info=True)
+            logger.error(
+                "[%s] Unhandled exception in live loop: %s\n%s",
+                self.camera_id,
+                mask_source(str(e)),
+                mask_source(traceback.format_exc()),
+            )
         finally:
             self._stop_ai_worker()
-            try:
-                self._evidence_executor.shutdown(wait=False)
-            except Exception:
-                pass
+            self._shutdown_evidence_executor()
             if not fatal_error:
                 self.status = "stopped"
             with self._lock:
