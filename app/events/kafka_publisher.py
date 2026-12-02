@@ -5,6 +5,7 @@ Payload phải validate qua ViolationEvent schema trước khi publish.
 
 import json
 import logging
+import threading
 from confluent_kafka import Producer
 from app import config
 from app.constants import KAFKA_TOPIC_VIOLATION, KAFKA_PRODUCER_ID
@@ -13,17 +14,48 @@ from app.schemas.violation_event import ViolationEvent
 logger = logging.getLogger(__name__)
 
 _producer: Producer | None = None
+_producer_lock = threading.RLock()
+_poll_stop_event = threading.Event()
+_poll_thread: threading.Thread | None = None
+
+
+def _poll_loop() -> None:
+    """Periodically poll the Kafka producer so async delivery callbacks fire during idle gaps."""
+    while not _poll_stop_event.wait(0.2):
+        with _producer_lock:
+            prod = _producer
+        if prod is None:
+            continue
+        try:
+            prod.poll(0.1)
+        except Exception as exc:
+            logger.debug("Kafka background poll error: %s", exc)
+
+
+def _ensure_poller_started() -> None:
+    global _poll_thread
+    if _poll_thread is not None and _poll_thread.is_alive():
+        return
+    _poll_stop_event.clear()
+    _poll_thread = threading.Thread(
+        target=_poll_loop,
+        name="kafka-producer-poller",
+        daemon=True,
+    )
+    _poll_thread.start()
 
 
 def get_producer() -> Producer:
     global _producer
-    if _producer is None:
-        broker = config.KAFKA_BROKER
-        conf = {"bootstrap.servers": broker}
-        if "[::1]" in broker or "::1" in broker:
-            conf["broker.address.family"] = "v6"
-        _producer = Producer(conf)
-    return _producer
+    with _producer_lock:
+        if _producer is None:
+            broker = config.KAFKA_BROKER
+            conf = {"bootstrap.servers": broker}
+            if "[::1]" in broker or "::1" in broker:
+                conf["broker.address.family"] = "v6"
+            _producer = Producer(conf)
+        _ensure_poller_started()
+        return _producer
 
 
 def _delivery_report(err, msg):
@@ -61,20 +93,33 @@ def publish_violation(event: ViolationEvent) -> None:
         "producer": KAFKA_PRODUCER_ID,
         "payload": validated.model_dump(by_alias=True),
     }
-    producer = get_producer()
-    producer.produce(
-        topic=KAFKA_TOPIC_VIOLATION,
-        value=json.dumps(envelope, ensure_ascii=False).encode("utf-8"),
-        callback=_delivery_report,
-    )
-    producer.poll(0)
+    encoded = json.dumps(envelope, ensure_ascii=False).encode("utf-8")
+    with _producer_lock:
+        producer = get_producer()
+        producer.produce(
+            topic=KAFKA_TOPIC_VIOLATION,
+            value=encoded,
+            callback=_delivery_report,
+        )
+        producer.poll(0)
 
 
 def flush_producer(timeout: float = 5.0) -> int:
-    """Flush pending messages in the producer queue."""
-    global _producer
-    if _producer is not None:
-        remaining = _producer.flush(timeout)
+    """Flush pending messages in the producer queue and stop background poller cleanly."""
+    global _poll_thread
+    with _producer_lock:
+        prod = _producer
+        poll_thr = _poll_thread
+        _poll_stop_event.set()
+        _poll_thread = None
+
+    if poll_thr is not None and poll_thr.is_alive():
+        poll_thr.join(timeout=1.0)
+
+    if prod is not None:
+        with _producer_lock:
+            remaining = prod.flush(timeout)
+            prod.poll(0)
         logger.info("Kafka producer flushed. Remaining messages: %d", remaining)
         return remaining
     return 0

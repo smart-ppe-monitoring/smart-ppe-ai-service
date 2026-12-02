@@ -5,6 +5,7 @@ thông qua ánh xạ TÊN lớp — pipeline không phụ thuộc ID số của 
 nên đổi model chỉ cần sửa config.
 """
 from dataclasses import dataclass
+from typing import Optional
 
 PERSON = "person"
 HELMET = "helmet"
@@ -26,7 +27,7 @@ class Detection:
     class_name: str
     confidence: float
     bbox: tuple  # (x1, y1, x2, y2) pixel, gốc trên-trái
-    track_id: int = None  # None khi không chạy tracking hoặc đối tượng chưa được gán ID
+    track_id: Optional[int] = None  # None khi không chạy tracking hoặc đối tượng chưa được gán ID
 
 
 def _norm(name: str) -> str:
@@ -43,7 +44,7 @@ def normalize_results(results, frame_w: int, frame_h: int):
 
     Bbox được đổi từ (x1,y1,x2,y2) float sang số nguyên và cắt về trong ảnh.
     """
-    detections = []
+    detections: list[Detection] = []
     names = getattr(results, "names", None) or {}
     boxes = results.boxes
     if boxes is None or len(boxes) == 0:

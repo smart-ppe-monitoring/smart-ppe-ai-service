@@ -95,21 +95,36 @@ _CLOUD_METADATA_IPV6 = ipaddress.ip_address("fd00:ec2::254")
 _ZERO_NET_IPV4 = ipaddress.ip_network("0.0.0.0/8")
 
 
-def _is_dangerous_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+def _is_dangerous_ip(
+    ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address,
+    *,
+    allow_private: bool = False,
+) -> bool:
     mapped = getattr(ip_obj, "ipv4_mapped", None)
     if mapped is not None:
-        return _is_dangerous_ip(mapped)
+        return _is_dangerous_ip(mapped, allow_private=allow_private)
+    sixtofour = getattr(ip_obj, "sixtofour", None)
+    if sixtofour is not None:
+        return _is_dangerous_ip(sixtofour, allow_private=allow_private)
+    teredo = getattr(ip_obj, "teredo", None)
+    if isinstance(teredo, tuple):
+        if any(_is_dangerous_ip(t, allow_private=allow_private) for t in teredo if t is not None):
+            return True
     if isinstance(ip_obj, ipaddress.IPv4Address) and ip_obj in _ZERO_NET_IPV4:
         return True
     if ip_obj == _CLOUD_METADATA_IPV6:
         return True
-    return bool(
+    if (
         ip_obj.is_loopback
         or ip_obj.is_link_local
         or ip_obj.is_unspecified
         or ip_obj.is_multicast
         or ip_obj.is_reserved
-    )
+    ):
+        return True
+    if not allow_private and (ip_obj.is_private or not ip_obj.is_global):
+        return True
+    return False
 
 
 def _is_blocked_stream_host(
@@ -127,33 +142,43 @@ def _is_blocked_stream_host(
     ):
         return True
 
+    normalized_allowlist = {
+        h.strip().lower().rstrip(".")
+        for h in (allowed_rtsp_hosts or set())
+        if h and h.strip()
+    }
+    explicitly_allowlisted = host in normalized_allowlist
+
     try:
         ip_obj = ipaddress.ip_address(host)
     except ValueError:
         ip_obj = None
 
     if ip_obj is not None:
-        return _is_dangerous_ip(ip_obj)
+        return _is_dangerous_ip(ip_obj, allow_private=explicitly_allowlisted)
 
-    explicitly_allowlisted = bool(allowed_rtsp_hosts and host in allowed_rtsp_hosts)
     if "." not in host and not explicitly_allowlisted:
         return True
 
     try:
         addr_infos = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
     except OSError:
-        return False
+        # Fail-closed khi DNS phân giải thất bại (tránh DNS rebinding/SSRF bypass)
+        return True
+
+    if not addr_infos:
+        return True
 
     for info in addr_infos:
         sockaddr = info[4]
         if not sockaddr:
             continue
-        raw_ip = sockaddr[0].split("%", 1)[0]
+        raw_ip = str(sockaddr[0]).split("%", 1)[0]
         try:
             resolved_ip = ipaddress.ip_address(raw_ip)
         except ValueError:
             continue
-        if _is_dangerous_ip(resolved_ip):
+        if _is_dangerous_ip(resolved_ip, allow_private=explicitly_allowlisted):
             return True
 
     return False

@@ -16,6 +16,7 @@ Xử lý track mất / che khuất:
     thể xác nhận sai — chấp nhận để giảm false negative; cần đánh giá trên video thật.
 """
 from dataclasses import dataclass
+from typing import Optional
 
 from app.config import (
     CONFIRMATION_DURATION_S,
@@ -40,7 +41,7 @@ class ConfirmedViolation:
     confirmed_t: float   # thời điểm xác nhận (giây)
     duration_s: float    # tổng thời gian CANDIDATE trong chuỗi
     reference_frame: object = None  # Ảnh đối chứng chụp trước đó (tuân thủ hoặc t=0s)
-    reference_bbox: tuple = None    # Bounding box của người tại thời điểm chụp đối chứng (x1, y1, x2, y2)
+    reference_bbox: Optional[tuple] = None    # Bounding box của người tại thời điểm chụp đối chứng (x1, y1, x2, y2)
     reference_type: str = "COMPLIANT"  # "COMPLIANT" | "START"
 
 

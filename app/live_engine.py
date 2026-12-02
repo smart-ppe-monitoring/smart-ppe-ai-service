@@ -305,6 +305,8 @@ class LiveStreamSession:
         self.auto_reconnect = bool(auto_reconnect)
         self.loop_on_eof = bool(loop_on_eof)
         self.managed = bool(managed)
+        self.owner_user_id: Optional[str] = None
+        self.owner_site_id: Optional[str] = None
         self._sync_camera_uuid: Optional[str] = None
         self.reconnect_count = 0
         self.last_frame_at: Optional[float] = None
@@ -1137,6 +1139,7 @@ class LiveStreamSession:
                 needs_pacing = not is_live_cctv
                 last_ai_submit_t = 0.0
                 last_frame_tick = time.perf_counter()
+                live_stream_start_mono: Optional[float] = None
 
                 try:
                     with reader:
@@ -1180,8 +1183,20 @@ class LiveStreamSession:
 
                             if should_run_ai:
                                 last_ai_submit_t = now_perf
-                                eff_fps = self.target_fps if needs_pacing else (reader.fps if reader.fps > 0 else 25.0)
-                                t_frame_s = round(loop_time_offset_s + (frame_num - 1) / eff_fps, 3)
+                                if is_live_cctv:
+                                    # RTSP/FFmpeg có thể báo CAP_PROP_FPS=90000 (RTP clock rate),
+                                    # nên luồng trực tiếp bắt buộc dùng đồng hồ monotonic thực tế.
+                                    if live_stream_start_mono is None:
+                                        live_stream_start_mono = time.monotonic()
+                                    t_frame_s = round(
+                                        loop_time_offset_s + max(0.0, time.monotonic() - live_stream_start_mono),
+                                        3,
+                                    )
+                                else:
+                                    raw_fps = float(getattr(reader, "fps", 0.0) or 0.0)
+                                    reader_fps = raw_fps if 0.0 < raw_fps <= 240.0 else 25.0
+                                    eff_fps = self.target_fps if needs_pacing else reader_fps
+                                    t_frame_s = round(loop_time_offset_s + (frame_num - 1) / eff_fps, 3)
                                 last_t_frame_s = max(last_t_frame_s, t_frame_s)
                                 if run_ai_inline:
                                     self._process_ai_step(
@@ -1224,6 +1239,16 @@ class LiveStreamSession:
                     )
                     self._stop_requested.wait(0.2)
                     continue
+
+                if is_live_cctv and live_stream_start_mono is not None:
+                    loop_time_offset_s = round(
+                        max(
+                            last_t_frame_s + (1.0 / max(1.0, self.ai_fps)),
+                            loop_time_offset_s + max(0.0, time.monotonic() - live_stream_start_mono),
+                        ),
+                        3,
+                    )
+                    live_stream_start_mono = None
 
                 if self.auto_reconnect:
                     reconnect_attempt += 1

@@ -3,6 +3,8 @@ Centralized constants for smart-ppe-ai-service.
 NEVER hard-code these values elsewhere in the codebase.
 """
 
+import os
+
 # ─── Kafka ───────────────────────────────────────────────────────────────────
 KAFKA_TOPIC_VIOLATION = "ppe.violation.detected"
 KAFKA_PRODUCER_ID = "ai-inference-engine"
@@ -67,7 +69,7 @@ STATE_CONFIRMED = "CONFIRMED_VIOLATION"
 STATE_UNKNOWN = "UNKNOWN"
 
 # ─── Offline Buffer ───────────────────────────────────────────────────────────
-OFFLINE_BUFFER_DB = "offline_buffer.db"
+OFFLINE_BUFFER_DB = os.getenv("OFFLINE_BUFFER_DB", "offline_buffer.db")
 OFFLINE_BUFFER_BATCH_SIZE = 50
 
 # ─── Frame Defaults ───────────────────────────────────────────────────────────

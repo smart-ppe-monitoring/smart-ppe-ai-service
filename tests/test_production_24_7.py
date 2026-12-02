@@ -459,7 +459,7 @@ def test_override_source_forces_dispatch_disabled_and_blocks_ssrf(prod_client):
                 json={
                     "camera_id": "CAM-TEST",
                     "camera_uuid": "0199a001-0000-7000-8000-000000000099",
-                    "source": "rtsp://cam:pw@10.20.30.40:554/live",
+                    "source": "rtsp://cam:pw@93.184.216.34:554/live",
                 },
             )
             assert res.status_code == 200

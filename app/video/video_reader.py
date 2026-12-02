@@ -40,7 +40,7 @@ def resolve_youtube_url(url: str) -> str:
     if not is_youtube_url(url):
         raise VideoSourceError(f"URL YouTube không an toàn hoặc không được hỗ trợ: {mask_source(url)}")
     try:
-        import yt_dlp
+        import yt_dlp  # type: ignore[import-untyped]
         ydl_opts = {
             "format": "bestvideo[ext=mp4][height<=720]/bestvideo[height<=720]/bestvideo/best[ext=mp4]/best",
             "quiet": True,

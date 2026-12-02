@@ -11,6 +11,8 @@ Phát hiện chuyển cảnh giúp:
    vắt ngang qua cú chuyển cảnh, ngăn chặn triệt để tình trạng ảnh đối chứng và ảnh vi phạm
    chụp ở hai cảnh quay khác nhau.
 """
+from typing import Optional
+
 import cv2
 import numpy as np
 
@@ -21,7 +23,7 @@ class SceneCutDetector:
     def __init__(self, threshold: float = 35.0, sample_size=(160, 90)):
         self.threshold = float(threshold)
         self.sample_size = sample_size
-        self._prev_small_gray = None
+        self._prev_small_gray: Optional[np.ndarray] = None
 
     def check(self, frame: np.ndarray) -> bool:
         """Kiểm tra frame hiện tại có phải là điểm bắt đầu của một cảnh quay mới không.
@@ -53,5 +55,5 @@ class SceneCutDetector:
 
     def reset(self):
         """Reset trạng thái cảnh quay."""
-        self._prev_small_gray = None
+        self._prev_small_gray: Optional[np.ndarray] = None
 

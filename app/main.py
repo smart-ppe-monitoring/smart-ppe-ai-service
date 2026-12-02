@@ -139,16 +139,18 @@ def _build_violation_event(
         track_id_val = int(raw_track_id) if raw_track_id is not None else None
 
         schema_detections.append(
-            SchemaDetection(
-                classLabel=cls_label,
-                confidence=round(float(d.confidence), 2),
-                box=BoundingBox(
-                    x=float(d.bbox[0]),
-                    y=float(d.bbox[1]),
-                    width=float(d.bbox[2] - d.bbox[0]),
-                    height=float(d.bbox[3] - d.bbox[1]),
-                ),
-                trackId=track_id_val,
+            SchemaDetection.model_validate(
+                {
+                    "class": cls_label,
+                    "confidence": round(float(d.confidence), 2),
+                    "box": BoundingBox(
+                        x=float(d.bbox[0]),
+                        y=float(d.bbox[1]),
+                        width=float(d.bbox[2] - d.bbox[0]),
+                        height=float(d.bbox[3] - d.bbox[1]),
+                    ),
+                    "trackId": track_id_val,
+                }
             )
         )
 
@@ -232,7 +234,7 @@ def run_pipeline(
     roi_polygons: Optional[list] = None,
 ) -> int:
     """Run the video intelligence pipeline for a single source stream/file."""
-    actual_source = source or config.VIDEO_SOURCE
+    actual_source = source or config.DEFAULT_SOURCE
     helmet_confirmation_duration = (
         rules.helmet_confirmation_s if rules else config.CONFIRMATION_DURATION_HELMET_S
     )
@@ -425,7 +427,7 @@ def run_pipeline(
                         out_path = out_dir_path / f"{src_name}_det.mp4"
                         writer = cv2.VideoWriter(
                             str(out_path),
-                            cv2.VideoWriter_fourcc(*"mp4v"),
+                            getattr(cv2, "VideoWriter_fourcc")(*"mp4v"),
                             reader.fps if reader.fps > 0 else 25.0,
                             (frame_w, frame_h),
                         )

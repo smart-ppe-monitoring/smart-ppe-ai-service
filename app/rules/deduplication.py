@@ -16,6 +16,7 @@ Heuristic — cần đánh giá trên video thật với người đi ra/vào kh
 """
 import uuid
 from dataclasses import dataclass
+from typing import Optional
 
 from app.config import (
     COOLDOWN_DURATION_S,
@@ -38,7 +39,7 @@ class ViolationEvent:
     confirmed_t: float
     duration_s: float
     reference_frame: object = None  # Frame đối chứng trước đó
-    reference_bbox: tuple = None    # Bounding box của người tại thời điểm đối chứng
+    reference_bbox: Optional[tuple] = None    # Bounding box của người tại thời điểm đối chứng
     reference_type: str = "COMPLIANT"
 
 

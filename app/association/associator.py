@@ -11,6 +11,7 @@ Theo mục 8 (Heuristic ghép Helmet/Vest) của tài liệu Phase 2:
 FP/FN trên video thật (VI-12).
 """
 from dataclasses import dataclass
+from typing import Optional
 
 from app.config import (
     MIN_PERSON_HEIGHT_PX,
@@ -35,8 +36,8 @@ class PersonPPE:
     """
     person_track_id: int
     person_bbox: tuple  # (x1, y1, x2, y2)
-    helmet_track_id: int = None
-    vest_track_id: int = None
+    helmet_track_id: Optional[int] = None
+    vest_track_id: Optional[int] = None
     status: str = MATCHED  # MATCHED | UNKNOWN
 
 

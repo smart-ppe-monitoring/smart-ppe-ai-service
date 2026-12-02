@@ -67,7 +67,7 @@ def test_live_source_allows_webcam_youtube_rtsp():
     assert test_ui_server._resolve_live_source("0") == 0
     yt = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
     assert test_ui_server._resolve_live_source(yt) == yt
-    rtsp = "rtsp://user:pass@10.0.0.5:554/stream1"
+    rtsp = "rtsp://user:pass@93.184.216.34:554/stream1"
     assert test_ui_server._resolve_live_source(rtsp) == rtsp
 
 

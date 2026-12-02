@@ -90,8 +90,10 @@ _FALLBACK = SafetyRulesConfig(
 
 
 def _parse_safety_rules_payload(data: dict) -> SafetyRulesConfig:
-    rules_dict = data.get("rules") if isinstance(data.get("rules"), dict) else {}
-    model_version = data.get("modelVersion") if isinstance(data.get("modelVersion"), dict) else {}
+    raw_rules = data.get("rules")
+    rules_dict: dict = raw_rules if isinstance(raw_rules, dict) else {}
+    raw_model_version = data.get("modelVersion")
+    model_version: dict = raw_model_version if isinstance(raw_model_version, dict) else {}
     model_path = (
         model_version.get("modelPath")
         or data.get("modelVersionId")

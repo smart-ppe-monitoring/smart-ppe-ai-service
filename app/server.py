@@ -146,7 +146,7 @@ async def lifespan(_app: FastAPI):
     yield
     camera_sync_manager.stop_telemetry_background()
     camera_sync_manager.stop_background()
-    live_engine_manager.stop_all()
+    await asyncio.to_thread(live_engine_manager.stop_all)
     try:
         flush_producer(timeout=2.0)
     except Exception:
@@ -341,7 +341,8 @@ async def start_production_live(
     active_mv_id = camera_sync_manager.active_model_version_id if not req.model else None
 
     try:
-        session = live_engine_manager.start_session(
+        session = await asyncio.to_thread(
+            live_engine_manager.start_session,
             camera_id=resolved_cam_code,
             camera_uuid=resolved_cam_uuid,
             source=source_val,

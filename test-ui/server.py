@@ -133,7 +133,27 @@ app = FastAPI(
     redoc_url="/redoc",
     lifespan=lifespan,
 )
+class StudioApiPrefixMiddleware:
+    """Tương thích đường dẫn proxy frontend (/studio/api/* -> /api/*)."""
+
+    def __init__(self, app_asgi):
+        self.app = app_asgi
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") in ("http", "websocket"):
+            path = scope.get("path", "")
+            if path == "/studio/api" or path.startswith("/studio/api/"):
+                rewritten = "/api" + path[len("/studio/api"):]
+                scope = dict(scope)
+                scope["path"] = rewritten
+                raw_path = scope.get("raw_path")
+                if isinstance(raw_path, (bytes, bytearray)) and raw_path.startswith(b"/studio/api"):
+                    scope["raw_path"] = b"/api" + raw_path[len(b"/studio/api"):]
+        await self.app(scope, receive, send)
+
+
 logger = logging.getLogger("test_ui_server")
+app.add_middleware(StudioApiPrefixMiddleware)
 app.add_middleware(TrustedHostMiddleware, allowed_hosts=TEST_UI_ALLOWED_HOSTS)
 
 JOB_ID_RE = re.compile(r"^[a-zA-Z0-9_-]+$")
