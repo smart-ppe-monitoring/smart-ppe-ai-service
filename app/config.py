@@ -139,6 +139,9 @@ AI_TELEMETRY_PUSH_INTERVAL_S: float = max(
 )
 LIVE_DISPATCH_DEFAULT: bool = (os.getenv("LIVE_DISPATCH_ENABLED") or "true").strip().lower() in ("1", "true", "yes")
 LIVE_ALLOW_HTTP_STREAMS: bool = os.getenv("LIVE_ALLOW_HTTP_STREAMS", "false").strip().lower() in ("1", "true", "yes")
+LIVE_UPLOAD_MAX_MB: int = max(1, int(os.getenv("LIVE_UPLOAD_MAX_MB", "200")))
+LIVE_UPLOAD_MAX_FILES: int = max(1, int(os.getenv("LIVE_UPLOAD_MAX_FILES", "20")))
+LIVE_UPLOAD_MAX_AGE_HOURS: float = max(0.0, float(os.getenv("LIVE_UPLOAD_MAX_AGE_HOURS", "72")))
 LIVE_ALLOWED_RTSP_HOSTS: set[str] = {
     h.strip().lower() for h in os.getenv("LIVE_ALLOWED_RTSP_HOSTS", "").split(",") if h.strip()
 }

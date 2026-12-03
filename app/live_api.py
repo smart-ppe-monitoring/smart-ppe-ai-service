@@ -10,6 +10,7 @@ import ipaddress
 from pathlib import Path
 import re
 import socket
+import time
 from typing import Annotated, Any, Callable, List, Optional
 from urllib.parse import urlparse
 
@@ -23,6 +24,7 @@ from app.auth import (
     PERM_PPE_CAMERA_MANAGE,
     PERM_PPE_CAMERA_READ,
     PERM_PPE_INCIDENT_READ,
+    PERM_PPE_MODEL_MANAGE,
     PERM_PPE_MODEL_READ,
     require_any_permission,
 )
@@ -35,6 +37,7 @@ from app.live_engine import (
 from app.video.video_reader import is_youtube_url
 
 VIDEO_EXT = {".mp4", ".mov", ".avi", ".mkv", ".m4v"}
+UPLOAD_CHUNK_SIZE_BYTES = 1024 * 1024
 JOB_ID_RE = re.compile(r"^[A-Za-z0-9_-]{3,64}$")
 EVIDENCE_FILE_RE = re.compile(r"^[0-9a-f]{12}(?:_ref)?\.jpg$")
 
@@ -282,6 +285,92 @@ def scan_uploaded_videos(upload_dir: Path) -> list[dict]:
     return videos
 
 
+def is_valid_video_magic(header: bytes) -> bool:
+    """Validate initial header bytes against known video container signatures (MP4, MOV, AVI, MKV)."""
+    if len(header) < 12:
+        return False
+    # MP4 / M4V / MOV (ISOBMFF / QuickTime boxes: ftyp, moov, mdat, wide, skip, free)
+    if header[4:8] in (b"ftyp", b"moov", b"mdat", b"wide", b"skip", b"free"):
+        return True
+    # QuickTime box lengths with qt brand at offset 4
+    if header[:4] in (b"\x00\x00\x00\x14", b"\x00\x00\x00\x20"):
+        return True
+    # AVI (RIFF ... AVI  / AVIX)
+    if header[:4] == b"RIFF" and header[8:12] in (b"AVI ", b"AVIX"):
+        return True
+    # Matroska MKV / WebM (EBML header \x1a\x45\xdf\xa3)
+    if header[:4] == b"\x1a\x45\xdf\xa3":
+        return True
+    return False
+
+
+def prune_old_uploads(
+    upload_dir: Path,
+    *,
+    active_sources: Optional[set[str]] = None,
+    max_files: int = 20,
+    max_age_hours: float = 72.0,
+) -> int:
+    """Dọn bớt video upload cũ ngoài giới hạn số lượng/tuổi, luôn giữ file đang phát live."""
+    if not upload_dir.exists():
+        return 0
+
+    resolved_root = upload_dir.resolve()
+    active_tokens: set[str] = set()
+    for src in active_sources or set():
+        cleaned = str(src).strip()
+        if not cleaned:
+            continue
+        active_tokens.add(cleaned)
+        try:
+            src_path = Path(cleaned)
+            active_tokens.add(src_path.name)
+            active_tokens.add(src_path.stem)
+            if src_path.exists():
+                active_tokens.add(str(src_path.resolve()))
+        except OSError:
+            pass
+
+    entries: list[tuple[float, Path]] = []
+    for entry in upload_dir.iterdir():
+        if not entry.is_file() or entry.suffix.lower() not in VIDEO_EXT:
+            continue
+        try:
+            resolved_entry = str(entry.resolve())
+        except OSError:
+            resolved_entry = str(entry)
+        if (
+            resolved_entry in active_tokens
+            or entry.name in active_tokens
+            or entry.stem in active_tokens
+        ):
+            continue
+        try:
+            mtime = entry.stat().st_mtime
+        except OSError:
+            continue
+        entries.append((mtime, entry))
+
+    entries.sort(key=lambda item: item[0], reverse=True)
+    file_cap = max(1, int(max_files))
+    age_limit_s = float(max_age_hours) * 3600.0 if max_age_hours > 0 else 0.0
+    now = time.time()
+    removed = 0
+
+    for idx, (mtime, entry) in enumerate(entries):
+        over_cap = idx >= file_cap
+        expired = age_limit_s > 0 and (now - mtime) > age_limit_s
+        if over_cap or expired:
+            try:
+                resolved = entry.resolve()
+                if resolved.is_relative_to(resolved_root):
+                    resolved.unlink(missing_ok=True)
+                    removed += 1
+            except OSError:
+                pass
+    return removed
+
+
 def can_access_live_session(session: Any, auth: Optional[AuthContext]) -> bool:
     """Kiểm tra quyền truy cập một phiên Live theo site_id hoặc người tạo phiên test."""
     if auth is None or auth.is_internal or auth.is_admin or auth.site_ids is None:
@@ -336,6 +425,15 @@ def create_common_live_router(
         if enforce_auth
         else _noop_auth
     )
+    video_list_read_dep = (
+        require_any_permission(
+            PERM_PPE_CAMERA_READ,
+            PERM_PPE_MODEL_READ,
+            PERM_PPE_MODEL_MANAGE,
+        )
+        if enforce_auth
+        else _noop_auth
+    )
     camera_manage_dep = (
         require_any_permission(PERM_PPE_CAMERA_MANAGE)
         if enforce_auth
@@ -352,7 +450,7 @@ def create_common_live_router(
         return await asyncio.to_thread(scan_models_from_disk, models_dir)
 
     @router.get("/api/live/videos", tags=["Live Stream AI Engine"], summary="Danh sách video trong uploads/ sẵn sàng phát trực tiếp")
-    async def list_live_videos(_auth: Optional[AuthContext] = Depends(camera_read_dep)):
+    async def list_live_videos(_auth: Optional[AuthContext] = Depends(video_list_read_dep)):
         return await asyncio.to_thread(scan_uploaded_videos, upload_dir)
 
     @router.get("/api/live/{camera_id}/stream", tags=["Live Stream AI Engine"], summary="Phát luồng MJPEG trực tiếp")

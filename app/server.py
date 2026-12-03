@@ -16,8 +16,9 @@ import os
 from pathlib import Path
 import threading
 from typing import Annotated, Optional
+import uuid
 
-from fastapi import Body, Depends, FastAPI, HTTPException
+from fastapi import Body, Depends, FastAPI, File, HTTPException, UploadFile
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
@@ -27,6 +28,7 @@ from app.auth import (
     AuthContext,
     PERM_PPE_CAMERA_MANAGE,
     PERM_PPE_CAMERA_READ,
+    PERM_PPE_MODEL_MANAGE,
     PERM_SYSTEM_CONFIG_MANAGE,
     PERM_SYSTEM_CONFIG_READ,
     require_admin_or_permission,
@@ -43,8 +45,12 @@ from app.live_api import (
     LIVE_SOURCE_MAX_LEN,
     RoiPolygons,
     SafeId,
+    UPLOAD_CHUNK_SIZE_BYTES,
+    VIDEO_EXT,
     can_access_live_session,
     create_common_live_router,
+    is_valid_video_magic,
+    prune_old_uploads,
     resolve_live_source,
     resolve_model_path,
 )
@@ -253,6 +259,74 @@ async def trigger_live_sync(
         **status,
         "model_sync": model_sync,
         "sessions": sessions,
+    }
+
+
+@app.post("/api/upload", tags=["Live Stream AI Engine"], summary="Tải lên video test (.mp4/.mov/.avi/.mkv) để chạy AI Live")
+async def upload_live_video(
+    file: UploadFile = File(...),
+    _auth: AuthContext = Depends(
+        require_any_permission(PERM_PPE_CAMERA_MANAGE, PERM_PPE_MODEL_MANAGE)
+    ),
+):
+    suffix = Path(file.filename or "video.mp4").suffix.lower()
+    if suffix not in VIDEO_EXT:
+        raise HTTPException(
+            400,
+            f"File không phải video. Hỗ trợ: {', '.join(sorted(VIDEO_EXT))}",
+        )
+
+    header = await file.read(64)
+    await file.seek(0)
+    if not is_valid_video_magic(header):
+        raise HTTPException(
+            400,
+            "Định dạng nội dung file không hợp lệ (không khớp signature video)",
+        )
+
+    upload_root = UPLOAD_DIR.resolve()
+    upload_root.mkdir(parents=True, exist_ok=True)
+    job_id = uuid.uuid4().hex[:12]
+    dest = (upload_root / f"{job_id}{suffix}").resolve()
+    if not dest.is_relative_to(upload_root):
+        raise HTTPException(400, "Đường dẫn file không hợp lệ")
+
+    max_upload_bytes = max(1, int(config.LIVE_UPLOAD_MAX_MB)) * 1024 * 1024
+    total_size = 0
+    try:
+        with open(dest, "wb") as f_out:
+            while chunk := await file.read(UPLOAD_CHUNK_SIZE_BYTES):
+                total_size += len(chunk)
+                if total_size > max_upload_bytes:
+                    raise HTTPException(
+                        413,
+                        f"Dung lượng file vượt quá giới hạn tối đa cho phép ({config.LIVE_UPLOAD_MAX_MB}MB).",
+                    )
+                f_out.write(chunk)
+    except Exception:
+        if dest.exists():
+            dest.unlink(missing_ok=True)
+        raise
+
+    try:
+        active_sources = {
+            str(s.source)
+            for s in live_engine_manager.iter_sessions()
+            if s.status not in ("stopped", "error") and s.source is not None
+        }
+        prune_old_uploads(
+            upload_root,
+            active_sources=active_sources,
+            max_files=config.LIVE_UPLOAD_MAX_FILES,
+            max_age_hours=config.LIVE_UPLOAD_MAX_AGE_HOURS,
+        )
+    except Exception as exc:
+        logger.debug("Upload cleanup skipped: %s", exc)
+
+    return {
+        "job_id": job_id,
+        "filename": dest.name,
+        "size_mb": round(total_size / (1024 * 1024), 2),
     }
 
 

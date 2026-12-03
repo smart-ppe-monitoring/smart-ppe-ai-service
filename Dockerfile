@@ -18,7 +18,7 @@ COPY models/ ./models/
 
 # Create directory for offline buffer SQLite DB and non-root appuser
 RUN useradd -u 1000 -m appuser \
-    && mkdir -p /data /app/outputs /app/evidences \
+    && mkdir -p /data /app/outputs /app/evidences /app/test-ui/uploads \
     && chown -R appuser:appuser /data /app
 
 ENV OFFLINE_BUFFER_DB=/data/offline_buffer.db

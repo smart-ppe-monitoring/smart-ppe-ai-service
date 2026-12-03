@@ -813,3 +813,179 @@ def test_sync_once_stops_orphaned_unmanaged_session_when_deleted_from_db():
             assert mock_exists.call_count == 2
         finally:
             mgr.stop_all()
+
+
+def test_production_upload_auth_rbac_and_validation(prod_client, tmp_path, monkeypatch):
+    monkeypatch.setattr(prod_server, "UPLOAD_DIR", tmp_path)
+    valid_mp4 = b"\x00\x00\x00\x18ftypisom" + (b"\x00" * 16384)
+
+    # 1. Unauthenticated -> 401
+    res_unauth = prod_client.post(
+        "/api/upload",
+        files={"file": ("clip.mp4", valid_mp4, "video/mp4")},
+    )
+    assert res_unauth.status_code == 401
+
+    # 2. Read-only role (SAFETY_OFFICER) -> 403
+    officer_hdrs = _auth_headers(role="SAFETY_OFFICER", site_id="0199a001-0000-7000-8000-0000000000aa")
+    res_officer = prod_client.post(
+        "/api/upload",
+        headers=officer_hdrs,
+        files={"file": ("clip.mp4", valid_mp4, "video/mp4")},
+    )
+    assert res_officer.status_code == 403
+
+    # 3. User with PPE_MODEL_MANAGE -> 200
+    model_mgr_hdrs = _auth_headers(role="CUSTOM", permissions=["PPE_MODEL_MANAGE"])
+    res_model_mgr = prod_client.post(
+        "/api/upload",
+        headers=model_mgr_hdrs,
+        files={"file": ("clip.mp4", valid_mp4, "video/mp4")},
+    )
+    assert res_model_mgr.status_code == 200
+    body_model_mgr = res_model_mgr.json()
+    assert body_model_mgr["filename"].endswith(".mp4")
+    assert (tmp_path / body_model_mgr["filename"]).is_file()
+
+    # 4. ADMIN & SAFETY_MANAGER validation: bad ext / bad magic / size limit
+    admin_hdrs = _auth_headers(role="ADMIN")
+    res_bad_ext = prod_client.post(
+        "/api/upload",
+        headers=admin_hdrs,
+        files={"file": ("notes.txt", valid_mp4, "text/plain")},
+    )
+    assert res_bad_ext.status_code == 400
+
+    res_bad_magic = prod_client.post(
+        "/api/upload",
+        headers=admin_hdrs,
+        files={"file": ("fake.mp4", b"NOT_A_VIDEO_HEADER" * 20, "video/mp4")},
+    )
+    assert res_bad_magic.status_code == 400
+
+    # Size limit 413 & no leftover file
+    before_files = {p.name for p in tmp_path.iterdir()}
+    monkeypatch.setattr(config, "LIVE_UPLOAD_MAX_MB", 1)
+    monkeypatch.setattr(prod_server, "UPLOAD_CHUNK_SIZE_BYTES", 512 * 1024)
+    oversized_mp4 = b"\x00\x00\x00\x18ftypisom" + (b"\x00" * (1024 * 1024 + 4096))
+    res_large = prod_client.post(
+        "/api/upload",
+        headers=admin_hdrs,
+        files={"file": ("huge.mp4", oversized_mp4, "video/mp4")},
+    )
+    assert res_large.status_code == 413
+    assert {p.name for p in tmp_path.iterdir()} == before_files
+
+
+def test_production_upload_then_list_videos_and_start_live(prod_client, tmp_path, monkeypatch):
+    from app.live_api import create_common_live_router
+
+    monkeypatch.setattr(prod_server, "UPLOAD_DIR", tmp_path)
+    # Rebind live router upload_dir for this test client if needed by patching scan_uploaded_videos / resolve_live_source
+    orig_routes = list(prod_app.router.routes)
+    test_router = create_common_live_router(
+        models_dir=prod_server.MODELS_DIR,
+        upload_dir=tmp_path,
+        enforce_auth=True,
+    )
+    # Patch router path target using helper patch for /api/live/videos & start
+    with patch("app.live_api.scan_uploaded_videos", side_effect=lambda _d: [
+        {"filename": p.name, "stem": p.stem, "size_mb": round(p.stat().st_size / (1024 * 1024), 2)}
+        for p in sorted(tmp_path.glob("*")) if p.is_file() and p.stat().st_size > 10000
+    ]), patch("app.live_engine.VideoReader"), patch("app.live_engine.Detector"):
+        mgr_hdrs = _auth_headers(role="SAFETY_MANAGER", site_id="0199a001-0000-7000-8000-0000000000aa")
+        valid_mp4 = b"\x00\x00\x00\x18ftypisom" + (b"\x00" * 16384)
+        up = prod_client.post(
+            "/api/upload",
+            headers=mgr_hdrs,
+            files={"file": ("test_clip.mp4", valid_mp4, "video/mp4")},
+        )
+        assert up.status_code == 200
+        up_json = up.json()
+        filename = up_json["filename"]
+        job_id = up_json["job_id"]
+        assert filename == f"{job_id}.mp4"
+
+        # Caller with PPE_MODEL_MANAGE can list /api/live/videos
+        model_hdrs = _auth_headers(role="CUSTOM", permissions=["PPE_MODEL_MANAGE"])
+        vids = prod_client.get("/api/live/videos", headers=model_hdrs)
+        assert vids.status_code == 200
+        assert any(v["filename"] == filename for v in vids.json())
+
+        # Start live session using uploaded filename -> dispatch_enabled=False
+        started = prod_client.post(
+            "/api/live/start",
+            headers=mgr_hdrs,
+            json={"camera_id": "CAM-UPLOAD-TEST", "source": filename},
+        )
+        assert started.status_code == 200
+        assert started.json()["dispatch_enabled"] is False
+        le.live_engine_manager.stop_all()
+
+    assert len(list(prod_app.router.routes)) == len(orig_routes)
+    assert test_router is not None
+
+
+def test_prune_old_uploads_preserves_active_and_removes_excess(tmp_path):
+    from app.live_api import prune_old_uploads
+
+    files = []
+    for i in range(4):
+        p = tmp_path / f"vid_{i}.mp4"
+        p.write_bytes(b"\x00\x00\x00\x18ftypisom" + (b"\x00" * 64))
+        ts = 1_700_000_000 + (i * 100)
+        import os as _os
+        _os.utime(p, (ts, ts))
+        files.append(p)
+
+    # vid_0 is oldest, vid_1 is second oldest; mark vid_0 as active so it is kept
+    removed = prune_old_uploads(
+        tmp_path,
+        active_sources={str(files[0].resolve())},
+        max_files=2,
+        max_age_hours=0.0,
+    )
+    assert removed == 1
+    assert files[0].exists()
+    assert not files[1].exists()
+    assert files[2].exists()
+    assert files[3].exists()
+
+
+def test_live_allow_http_streams_permits_public_https_and_blocks_ssrf(prod_client, monkeypatch):
+    import socket as _socket
+
+    monkeypatch.setattr(config, "LIVE_ALLOW_HTTP_STREAMS", True)
+    admin_hdrs = _auth_headers(role="ADMIN")
+
+    # Public HTTPS video URL (DNS resolved to Cloudflare-like public IP)
+    monkeypatch.setattr(
+        _socket,
+        "getaddrinfo",
+        lambda host, *_args, **_kwargs: [(_socket.AF_INET, _socket.SOCK_STREAM, 6, "", ("104.21.0.1", 0))],
+    )
+    with patch("app.live_engine.VideoReader"), patch("app.live_engine.Detector"):
+        res = prod_client.post(
+            "/api/live/start",
+            headers=admin_hdrs,
+            json={
+                "camera_id": "CAM-R2-MP4",
+                "source": "https://pub-example.r2.dev/videos/demo.mp4",
+            },
+        )
+        assert res.status_code == 200
+        assert res.json()["dispatch_enabled"] is False
+        le.live_engine_manager.stop_all()
+
+    # SSRF internal/loopback/metadata HTTPS URLs MUST STILL be rejected with 400
+    for bad_https in (
+        "https://127.0.0.1/secret.mp4",
+        "http://169.254.169.254/latest/meta-data",
+        "https://192.168.1.50/cam.mp4",
+    ):
+        res_bad = prod_client.post(
+            "/api/live/start",
+            headers=admin_hdrs,
+            json={"camera_id": "CAM-SSRF-HTTPS", "source": bad_https},
+        )
+        assert res_bad.status_code == 400, (bad_https, res_bad.text)
