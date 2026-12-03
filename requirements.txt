@@ -2,6 +2,7 @@
 
 # Core AI / CV
 ultralytics>=8.2.0          # YOLOv8 / YOLO11 + ByteTrack built-in
+lap>=0.5.12                 # Linear Assignment Problem solver required by Ultralytics ByteTrack
 opencv-python-headless>=4.9  # Video reading, frame processing
 yt-dlp>=2024.8.6            # YouTube & live stream URL resolution
 
