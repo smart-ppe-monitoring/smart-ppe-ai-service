@@ -129,10 +129,7 @@ async def fetch_system_default_rules() -> SafetyRulesConfig:
     """
     base_url = getattr(config, "SITE_SERVICE_URL", "http://localhost:8891").rstrip("/")
     url = f"{base_url}{HTTP_SAFETY_RULES_INTERNAL_DEFAULT}"
-    headers = _get_auth_headers()
-    gw_secret = getattr(config, "GATEWAY_INTERNAL_SECRET", "")
-    if gw_secret:
-        headers["x-gateway-secret"] = gw_secret
+    headers = _get_internal_m2m_headers()
     try:
         async with httpx.AsyncClient(timeout=3.0) as client:
             resp = await client.get(url, headers=headers)

@@ -132,6 +132,7 @@ JWT_JWKS_CACHE_TTL_S: int = max(30, int(os.getenv("JWT_JWKS_CACHE_TTL_S", "300")
 LIVE_MAX_SESSIONS_DEFAULT: int = max(1, int(os.getenv("LIVE_MAX_SESSIONS", "16")))
 AI_AUTO_SYNC_ENABLED: bool = os.getenv("AI_AUTO_SYNC_ENABLED", "true").strip().lower() in ("1", "true", "yes")
 AI_CAMERA_SYNC_INTERVAL_S: float = max(5.0, float(os.getenv("AI_CAMERA_SYNC_INTERVAL_S", "15")))
+AI_MODEL_POLL_INTERVAL_S: float = max(5.0, float(os.getenv("AI_MODEL_POLL_INTERVAL_S", "60")))
 AI_TELEMETRY_ENABLED: bool = os.getenv("AI_TELEMETRY_ENABLED", "true").strip().lower() in ("1", "true", "yes")
 AI_TELEMETRY_PUSH_INTERVAL_S: float = max(
     5.0,

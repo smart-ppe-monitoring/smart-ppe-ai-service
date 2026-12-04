@@ -138,6 +138,8 @@ def _isolate_env():
 
     sync_mgr = prod_server.camera_sync_manager
     orig_mv_id = sync_mgr.active_model_version_id
+    orig_loaded_mv_id = sync_mgr._loaded_model_version_id
+    orig_poll_mono = sync_mgr._last_model_poll_monotonic
     orig_mv = sync_mgr.active_model_version
     orig_mpath = sync_mgr.active_model_path
     orig_expected_path = sync_mgr.active_model_expected_path
@@ -153,6 +155,8 @@ def _isolate_env():
     config.GATEWAY_INTERNAL_SECRET = orig_gw
     config.JWT_PUBLIC_KEY = orig_pub
     sync_mgr.active_model_version_id = orig_mv_id
+    sync_mgr._loaded_model_version_id = orig_loaded_mv_id
+    sync_mgr._last_model_poll_monotonic = orig_poll_mono
     sync_mgr.active_model_version = orig_mv
     sync_mgr.active_model_path = orig_mpath
     sync_mgr.active_model_expected_path = orig_expected_path

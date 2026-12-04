@@ -1,10 +1,40 @@
+import os
+from pathlib import Path
 import re
 import time
+from typing import Optional
 from urllib.parse import urlparse
 
 import cv2
 
 from app import config
+from app.video.stream_security import resolve_safe_http_stream_redirects
+
+
+def _ensure_ssl_cert_file() -> Optional[str]:
+    """Đảm bảo OpenSSL/FFmpeg trong manylinux wheel tìm đúng CA bundle trên Debian container."""
+    existing = os.environ.get("SSL_CERT_FILE", "").strip()
+    if existing and Path(existing).is_file():
+        return existing
+
+    for candidate in ("/etc/ssl/certs/ca-certificates.crt", "/etc/ssl/cert.pem"):
+        if Path(candidate).is_file():
+            os.environ["SSL_CERT_FILE"] = candidate
+            return candidate
+
+    try:
+        import certifi
+
+        cert_path = certifi.where()
+        if cert_path and Path(cert_path).is_file():
+            os.environ["SSL_CERT_FILE"] = cert_path
+            return cert_path
+    except Exception:
+        pass
+    return None
+
+
+_ensure_ssl_cert_file()
 
 
 class VideoSourceError(Exception):
@@ -105,6 +135,19 @@ class VideoReader:
     def open(self):
         if self._opened:
             return self
+        _ensure_ssl_cert_file()
+        if (
+            isinstance(self.source, str)
+            and self.source.strip().lower().startswith(("http://", "https://"))
+            and not is_youtube_url(str(self.original_source))
+        ):
+            try:
+                self.source = resolve_safe_http_stream_redirects(
+                    self.source.strip(),
+                    allowed_rtsp_hosts=set(config.LIVE_ALLOWED_RTSP_HOSTS),
+                )
+            except ValueError as exc:
+                raise VideoSourceError(str(exc)) from exc
         if self._is_stream and not isinstance(self.source, int):
             self._cap = cv2.VideoCapture(str(self.source), cv2.CAP_FFMPEG)
         else:

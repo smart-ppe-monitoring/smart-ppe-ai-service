@@ -6,10 +6,8 @@ Dùng chung bởi production server (app/server.py) và Test-UI sandbox (test-ui
 from __future__ import annotations
 
 import asyncio
-import ipaddress
 from pathlib import Path
 import re
-import socket
 import time
 from typing import Annotated, Any, Callable, List, Optional
 from urllib.parse import urlparse
@@ -34,6 +32,13 @@ from app.live_engine import (
     get_evidence_owner,
     live_engine_manager,
 )
+from app.video.stream_security import (
+    _BLOCKED_STREAM_HOSTS,
+    _CLOUD_METADATA_IPV6,
+    _ZERO_NET_IPV4,
+    _is_blocked_stream_host,
+    _is_dangerous_ip,
+)
 from app.video.video_reader import is_youtube_url
 
 VIDEO_EXT = {".mp4", ".mov", ".avi", ".mkv", ".m4v"}
@@ -51,7 +56,7 @@ RoiPoint = Annotated[List[RoiCoord], Field(min_length=2, max_length=2)]
 RoiPolygon = Annotated[List[RoiPoint], Field(min_length=3, max_length=MAX_ROI_POINTS)]
 RoiPolygons = Annotated[List[RoiPolygon], Field(max_length=MAX_ROI_POLYGONS)]
 Fps = Annotated[float, Field(ge=1.0, le=60.0, allow_inf_nan=False)]
-ConfirmSeconds = Annotated[float, Field(ge=0.5, le=30.0, allow_inf_nan=False)]
+ConfirmSeconds = Annotated[float, Field(ge=0.5, le=60.0, allow_inf_nan=False)]
 
 
 class LiveStartRequest(BaseModel):
@@ -65,6 +70,8 @@ class LiveStartRequest(BaseModel):
     roi_polygons: Optional[RoiPolygons] = None
     confirmation_duration_s: ConfirmSeconds = 2.0
     confirmation_duration_vest_s: Optional[ConfirmSeconds] = None
+    cooldown_s: Optional[Annotated[float, Field(ge=1.0, le=3600.0, allow_inf_nan=False)]] = None
+    confidence_threshold: Optional[Annotated[float, Field(ge=0.05, le=1.0, allow_inf_nan=False)]] = None
     enable_no_helmet: bool = True
     enable_no_vest: bool = True
     enable_restricted_area: bool = True
@@ -85,106 +92,6 @@ class LiveConfigUpdateRequest(BaseModel):
     confirmation_duration_vest_s: Optional[ConfirmSeconds] = None
     cooldown_s: Optional[Annotated[float, Field(ge=1.0, le=3600.0, allow_inf_nan=False)]] = None
     confidence_threshold: Optional[Annotated[float, Field(ge=0.05, le=1.0, allow_inf_nan=False)]] = None
-
-
-_BLOCKED_STREAM_HOSTS = {
-    "localhost",
-    "ip6-localhost",
-    "ip6-loopback",
-    "metadata.google.internal",
-    "metadata",
-}
-_CLOUD_METADATA_IPV6 = ipaddress.ip_address("fd00:ec2::254")
-_ZERO_NET_IPV4 = ipaddress.ip_network("0.0.0.0/8")
-
-
-def _is_dangerous_ip(
-    ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address,
-    *,
-    allow_private: bool = False,
-) -> bool:
-    mapped = getattr(ip_obj, "ipv4_mapped", None)
-    if mapped is not None:
-        return _is_dangerous_ip(mapped, allow_private=allow_private)
-    sixtofour = getattr(ip_obj, "sixtofour", None)
-    if sixtofour is not None:
-        return _is_dangerous_ip(sixtofour, allow_private=allow_private)
-    teredo = getattr(ip_obj, "teredo", None)
-    if isinstance(teredo, tuple):
-        if any(_is_dangerous_ip(t, allow_private=allow_private) for t in teredo if t is not None):
-            return True
-    if isinstance(ip_obj, ipaddress.IPv4Address) and ip_obj in _ZERO_NET_IPV4:
-        return True
-    if ip_obj == _CLOUD_METADATA_IPV6:
-        return True
-    if (
-        ip_obj.is_loopback
-        or ip_obj.is_link_local
-        or ip_obj.is_unspecified
-        or ip_obj.is_multicast
-        or ip_obj.is_reserved
-    ):
-        return True
-    if not allow_private and (ip_obj.is_private or not ip_obj.is_global):
-        return True
-    return False
-
-
-def _is_blocked_stream_host(
-    hostname: str,
-    allowed_rtsp_hosts: Optional[set[str]] = None,
-) -> bool:
-    host = hostname.strip().lower().rstrip(".")
-    if not host:
-        return True
-    if (
-        host in _BLOCKED_STREAM_HOSTS
-        or host.endswith(".localhost")
-        or host.endswith(".internal")
-        or host.endswith(".local")
-    ):
-        return True
-
-    normalized_allowlist = {
-        h.strip().lower().rstrip(".")
-        for h in (allowed_rtsp_hosts or set())
-        if h and h.strip()
-    }
-    explicitly_allowlisted = host in normalized_allowlist
-
-    try:
-        ip_obj = ipaddress.ip_address(host)
-    except ValueError:
-        ip_obj = None
-
-    if ip_obj is not None:
-        return _is_dangerous_ip(ip_obj, allow_private=explicitly_allowlisted)
-
-    if "." not in host and not explicitly_allowlisted:
-        return True
-
-    try:
-        addr_infos = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
-    except OSError:
-        # Fail-closed khi DNS phân giải thất bại (tránh DNS rebinding/SSRF bypass)
-        return True
-
-    if not addr_infos:
-        return True
-
-    for info in addr_infos:
-        sockaddr = info[4]
-        if not sockaddr:
-            continue
-        raw_ip = str(sockaddr[0]).split("%", 1)[0]
-        try:
-            resolved_ip = ipaddress.ip_address(raw_ip)
-        except ValueError:
-            continue
-        if _is_dangerous_ip(resolved_ip, allow_private=explicitly_allowlisted):
-            return True
-
-    return False
 
 
 def resolve_live_source(

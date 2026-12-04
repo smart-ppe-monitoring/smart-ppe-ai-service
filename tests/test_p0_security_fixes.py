@@ -183,6 +183,8 @@ def test_sec_05_backend_client_auth_headers():
 
         with patch("httpx.AsyncClient.get", return_value=mock_resp) as mock_get:
             asyncio.run(fetch_system_default_rules())
-            # Verify Authorization header was passed to HTTP client
+            # Verify M2M internal headers were passed to HTTP client
             _, kwargs = mock_get.call_args
-            assert kwargs.get("headers") == {"Authorization": "Bearer mock-secret-jwt-token"}
+            sent_headers = kwargs.get("headers") or {}
+            assert sent_headers.get("Authorization") == "Bearer mock-secret-jwt-token"
+            assert sent_headers.get("x-internal-service-token") == "mock-secret-jwt-token"

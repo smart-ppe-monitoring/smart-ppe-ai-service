@@ -164,15 +164,15 @@ def _extract_internal_token(request: Request) -> Optional[str]:
 
 
 def _extract_jwt_token(request: Request) -> Optional[str]:
-    cookie_token = request.cookies.get("accessToken")
-    if isinstance(cookie_token, str) and cookie_token.strip():
-        return cookie_token.strip()
-
     auth_header = request.headers.get("authorization")
     if isinstance(auth_header, str):
         parts = auth_header.strip().split(None, 1)
         if len(parts) == 2 and parts[0].lower() == "bearer" and parts[1].strip():
             return parts[1].strip()
+
+    cookie_token = request.cookies.get("accessToken")
+    if isinstance(cookie_token, str) and cookie_token.strip():
+        return cookie_token.strip()
 
     return None
 
@@ -364,7 +364,7 @@ def verify_jwt_token(token: str) -> dict[str, Any]:
         raise HTTPException(401, "Token tạm thời không có quyền truy cập API nghiệp vụ")
 
     purpose = payload.get("purpose")
-    if purpose is not None and purpose != "ACCESS":
+    if purpose != "ACCESS":
         raise HTTPException(401, "Token không có quyền truy cập API nghiệp vụ")
 
     must_change = payload.get("mustChangePassword")
@@ -383,7 +383,7 @@ def _resolve_permissions(payload: dict[str, Any]) -> tuple[Set[str], bool]:
     is_admin = role_str == ROLE_ADMIN
 
     raw_perms = payload.get("permissions")
-    if isinstance(raw_perms, list) and len(raw_perms) > 0:
+    if isinstance(raw_perms, list):
         return {str(p) for p in raw_perms if p}, is_admin
 
     if is_admin:

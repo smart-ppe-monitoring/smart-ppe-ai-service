@@ -227,15 +227,40 @@ async def patch_live_runtime_config(
     }
 
 
+def _list_accessible_sessions(auth: AuthContext) -> list[dict]:
+    sessions = live_engine_manager.list_sessions()
+    if auth.is_internal or auth.is_admin or auth.site_ids is None:
+        return sessions
+    filtered = []
+    for item in sessions:
+        sess = live_engine_manager.get_session(item.get("camera_id", ""))
+        if sess is not None and can_access_live_session(sess, auth):
+            filtered.append(item)
+    return filtered
+
+
 @app.post("/api/live/sync", tags=["Live Stream AI Engine"], summary="Kích hoạt đồng bộ ngay toàn bộ camera ONLINE 24/7 và sự kiện deploy AI model")
 async def trigger_live_sync(
     req: Optional[LiveSyncRequest] = Body(default=None),
     auth: AuthContext = Depends(require_admin_or_permission(PERM_PPE_CAMERA_MANAGE)),
 ):
     model_sync = None
+    pre_max_sessions = None
+    pre_reload_sessions = None
     if req is not None and (
         req.trigger == EVENT_AI_MODEL_DEPLOYED or req.versionId or req.modelPath
     ):
+        if not (
+            auth.is_internal
+            or auth.is_admin
+            or auth.has_any_permission((PERM_PPE_MODEL_MANAGE,))
+        ):
+            raise HTTPException(
+                403,
+                "Không đủ quyền đồng bộ phiên bản mô hình AI toàn hệ thống (yêu cầu PPE_MODEL_MANAGE hoặc ADMIN)",
+            )
+        pre_max_sessions = live_engine_manager.get_max_sessions()
+        pre_reload_sessions = _list_accessible_sessions(auth)
         model_sync = await asyncio.to_thread(
             camera_sync_manager.apply_deployed_model_sync,
             version_id=req.versionId,
@@ -243,17 +268,15 @@ async def trigger_live_sync(
             model_path=req.modelPath,
             models_dir=MODELS_DIR,
             trigger=req.trigger,
+            async_reload=True,
         )
 
-    status = await asyncio.to_thread(camera_sync_manager.sync_once)
-    sessions = live_engine_manager.list_sessions()
-    if not (auth.is_internal or auth.is_admin or auth.site_ids is None):
-        filtered = []
-        for item in sessions:
-            sess = live_engine_manager.get_session(item.get("camera_id", ""))
-            if sess is not None and can_access_live_session(sess, auth):
-                filtered.append(item)
-        sessions = filtered
+    if model_sync and model_sync.get("reloaded_sessions", 0) > 0:
+        status = camera_sync_manager.get_status(max_sessions_override=pre_max_sessions)
+        sessions = pre_reload_sessions if pre_reload_sessions is not None else []
+    else:
+        status = await asyncio.to_thread(camera_sync_manager.sync_once)
+        sessions = _list_accessible_sessions(auth)
     return {
         "status": "synced",
         **status,
@@ -412,7 +435,7 @@ async def start_production_live(
             resolved_site_id = next(iter(sorted(auth.site_ids)))
 
     model_path = resolve_model_path(req.model, MODELS_DIR) or camera_sync_manager.active_model_path
-    active_mv_id = camera_sync_manager.active_model_version_id if not req.model else None
+    active_mv_id = camera_sync_manager.loaded_model_version_id if not req.model else None
 
     try:
         session = await asyncio.to_thread(

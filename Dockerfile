@@ -3,9 +3,9 @@ FROM python:3.11-slim AS base
 
 WORKDIR /app
 
-# System deps for OpenCV
+# System deps for OpenCV + CA certificates for FFmpeg TLS verification
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    libgl1 libglib2.0-0 \
+    ca-certificates libgl1 libglib2.0-0 \
     && rm -rf /var/lib/apt/lists/*
 
 # Install Python dependencies
@@ -23,6 +23,7 @@ RUN useradd -u 1000 -m appuser \
 
 ENV OFFLINE_BUFFER_DB=/data/offline_buffer.db
 ENV PORT=8000
+ENV SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
 
 EXPOSE 8000
 

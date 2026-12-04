@@ -99,6 +99,17 @@ def flush_offline_buffer(sync: bool = True) -> int:
         try:
             if sync:
                 publish_batch_sync(events)
+            else:
+                try:
+                    for ev in events:
+                        publish_violation(ev)
+                    flush_producer(timeout=5.0)
+                except Exception as k_err:
+                    logger.warning(
+                        "Kafka offline flush failed (%s), falling back to HTTP batch sync",
+                        k_err,
+                    )
+                    publish_batch_sync(events)
             delete_events(ids)
             total_flushed += len(events)
             logger.info("Successfully flushed batch of %d offline events", len(events))

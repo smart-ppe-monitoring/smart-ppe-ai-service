@@ -931,7 +931,11 @@ class LiveStreamSession:
             target_cam_uuid = (
                 self.camera_uuid
                 if self.camera_uuid and UUID_RE.match(self.camera_uuid)
-                else (self.camera_id if UUID_RE.match(self.camera_id) else None)
+                else (
+                    self.camera_id
+                    if self.managed and UUID_RE.match(self.camera_id)
+                    else None
+                )
             )
             if target_cam_uuid is None or self._telemetry_frames_delta <= 0:
                 return None

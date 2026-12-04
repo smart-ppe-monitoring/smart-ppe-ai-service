@@ -115,12 +115,14 @@ class CameraSyncManager:
         telemetry_push_interval_s: float = config.AI_TELEMETRY_PUSH_INTERVAL_S,
         models_dir: Optional[Path] = None,
         enable_reporting_sync: Optional[bool] = None,
+        model_poll_interval_s: float = config.AI_MODEL_POLL_INTERVAL_S,
     ):
         self.manager = manager
         self.dispatch_enabled = bool(dispatch_enabled)
         self.sync_interval_s = max(5.0, float(sync_interval_s))
         self.telemetry_enabled = bool(telemetry_enabled)
         self.telemetry_push_interval_s = max(5.0, float(telemetry_push_interval_s))
+        self.model_poll_interval_s = max(0.0, float(model_poll_interval_s))
         self.models_dir = (
             models_dir
             if models_dir is not None
@@ -131,7 +133,7 @@ class CameraSyncManager:
             if enable_reporting_sync is not None
             else (not bool(os.getenv("PYTEST_CURRENT_TEST")))
         )
-        self._sync_lock = threading.Lock()
+        self._sync_lock = threading.RLock()
         self._stop_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._telemetry_stop_event = threading.Event()
@@ -152,12 +154,19 @@ class CameraSyncManager:
         self.active_model_sync_status: str = "not_synced"
         self.active_model_sync_message: Optional[str] = None
         self.last_model_sync_at: Optional[str] = None
+        self._loaded_model_version_id: Optional[str] = None
+        self._last_model_poll_monotonic: float = 0.0
         self.last_telemetry_push_at: Optional[str] = None
         self.last_telemetry_pushed_count: int = 0
         self.last_telemetry_failed_count: int = 0
         self._last_telemetry_monotonic: float = 0.0
 
-    def get_status(self) -> Dict[str, Any]:
+    @property
+    def loaded_model_version_id(self) -> Optional[str]:
+        """Version ID tương ứng với weights đã nạp cục bộ (không trỏ sang bản bị weights_missing)."""
+        return self._loaded_model_version_id
+
+    def get_status(self, max_sessions_override: Optional[int] = None) -> Dict[str, Any]:
         return {
             "last_sync_at": self.last_sync_at,
             "last_sync_ok": self.last_sync_ok,
@@ -165,7 +174,11 @@ class CameraSyncManager:
             "last_synced_count": self.last_synced_count,
             "skipped_over_limit": list(self.skipped_over_limit),
             "dynamic_max_sessions": self.dynamic_max_sessions,
-            "max_sessions": self.manager.get_max_sessions(),
+            "max_sessions": (
+                max_sessions_override
+                if max_sessions_override is not None
+                else self.manager.get_max_sessions()
+            ),
             "dispatch_enabled": self.dispatch_enabled,
             "active_model_version_id": self.active_model_version_id,
             "active_model_version": self.active_model_version,
@@ -181,6 +194,61 @@ class CameraSyncManager:
             "last_telemetry_failed_count": self.last_telemetry_failed_count,
         }
 
+    def _perform_session_reloads(
+        self,
+        sessions_to_reload: List[Any],
+        resolved_local_path: str,
+        target_mv_id: Optional[str],
+    ) -> int:
+        reloaded = 0
+        with self._sync_lock:
+            for sess in sessions_to_reload:
+                try:
+                    self.manager.start_session(
+                        camera_id=sess.camera_id,
+                        camera_uuid=sess.camera_uuid,
+                        source=sess.source,
+                        site_id=sess.site_id,
+                        model_path=resolved_local_path,
+                        model_version_id=target_mv_id,
+                        target_fps=sess.target_fps,
+                        ai_fps=sess.ai_fps,
+                        roi_polygons=sess.roi_polygons,
+                        confirmation_duration_s=sess.confirmation_duration_s,
+                        confirmation_duration_vest_s=sess.confirmation_duration_vest_s,
+                        cooldown_s=sess.cooldown_s,
+                        confidence_threshold=sess.confidence_threshold,
+                        enable_no_helmet=sess.enable_no_helmet,
+                        enable_no_vest=sess.enable_no_vest,
+                        enable_restricted_area=sess.enable_restricted_area,
+                        enable_scene_cut=sess.enable_scene_cut,
+                        dispatch_enabled=sess.dispatch_enabled,
+                        auto_reconnect=sess.auto_reconnect,
+                        loop_on_eof=sess.loop_on_eof,
+                        managed=sess.managed,
+                    )
+                    reloaded += 1
+                except Exception as reload_err:
+                    logger.warning(
+                        "[%s] Failed hot-reloading deployed model '%s': %s",
+                        sess.camera_id,
+                        resolved_local_path,
+                        reload_err,
+                    )
+        return reloaded
+
+    def _reload_and_sync_background(
+        self,
+        sessions_to_reload: List[Any],
+        resolved_local_path: str,
+        target_mv_id: Optional[str],
+    ) -> None:
+        self._perform_session_reloads(sessions_to_reload, resolved_local_path, target_mv_id)
+        try:
+            self.sync_once()
+        except Exception as exc:
+            logger.debug("Background post-reload sync skipped: %s", exc)
+
     def apply_deployed_model_sync(
         self,
         *,
@@ -189,147 +257,172 @@ class CameraSyncManager:
         model_path: Optional[str] = None,
         models_dir: Optional[Path] = None,
         trigger: Optional[str] = None,
+        async_reload: bool = False,
     ) -> Dict[str, Any]:
         """Áp dụng thông tin phiên bản mô hình vừa deploy và hot-reload các phiên managed nếu weights thay đổi."""
-        now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        target_models_dir = models_dir if models_dir is not None else self.models_dir
+        with self._sync_lock:
+            now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            target_models_dir = models_dir if models_dir is not None else self.models_dir
 
-        if version_id and UUID_RE.match(str(version_id)):
-            self.active_model_version_id = str(version_id)
-        if isinstance(version, str) and version.strip():
-            self.active_model_version = version.strip()
-        self.active_model_expected_path = (
-            model_path.strip()
-            if isinstance(model_path, str) and model_path.strip()
-            else None
-        )
-        self.last_model_sync_at = now_iso
-
-        resolved_local_path = _resolve_safe_local_model_path(model_path, target_models_dir)
-        reloaded_sessions = 0
-
-        if resolved_local_path is not None:
-            self.active_model_path = resolved_local_path
-            self.active_model_sync_status = "synced"
-            self.active_model_sync_message = (
-                f"Loaded local weights {Path(resolved_local_path).name}"
+            if version_id and UUID_RE.match(str(version_id)):
+                self.active_model_version_id = str(version_id)
+            if isinstance(version, str) and version.strip():
+                self.active_model_version = version.strip()
+            self.active_model_expected_path = (
+                model_path.strip()
+                if isinstance(model_path, str) and model_path.strip()
+                else None
             )
-            if not os.getenv("PYTEST_CURRENT_TEST"):
-                threading.Thread(
-                    target=preload_detector,
-                    args=(resolved_local_path,),
-                    daemon=True,
-                    name="model-deploy-prewarm",
-                ).start()
+            self.last_model_sync_at = now_iso
 
-            for sess in self.manager.iter_sessions():
-                if self.active_model_version_id:
-                    sess.model_version_id = self.active_model_version_id
-                if (
-                    sess.managed
-                    and sess.status in ("initializing", "running", "reconnecting")
-                    and _normalize_model_path(sess.model_path) != _normalize_model_path(resolved_local_path)
-                ):
-                    try:
-                        self.manager.start_session(
-                            camera_id=sess.camera_id,
-                            camera_uuid=sess.camera_uuid,
-                            source=sess.source,
-                            site_id=sess.site_id,
-                            model_path=resolved_local_path,
-                            model_version_id=self.active_model_version_id,
-                            target_fps=sess.target_fps,
-                            ai_fps=sess.ai_fps,
-                            roi_polygons=sess.roi_polygons,
-                            confirmation_duration_s=sess.confirmation_duration_s,
-                            confirmation_duration_vest_s=sess.confirmation_duration_vest_s,
-                            cooldown_s=sess.cooldown_s,
-                            confidence_threshold=sess.confidence_threshold,
-                            enable_no_helmet=sess.enable_no_helmet,
-                            enable_no_vest=sess.enable_no_vest,
-                            enable_restricted_area=sess.enable_restricted_area,
-                            enable_scene_cut=sess.enable_scene_cut,
-                            dispatch_enabled=sess.dispatch_enabled,
-                            auto_reconnect=sess.auto_reconnect,
-                            loop_on_eof=sess.loop_on_eof,
-                            managed=sess.managed,
-                        )
-                        reloaded_sessions += 1
-                    except Exception as reload_err:
-                        logger.warning(
-                            "[%s] Failed hot-reloading deployed model '%s': %s",
-                            sess.camera_id,
+            resolved_local_path = _resolve_safe_local_model_path(model_path, target_models_dir)
+            reloaded_sessions = 0
+
+            if resolved_local_path is not None:
+                self.active_model_path = resolved_local_path
+                self._loaded_model_version_id = self.active_model_version_id
+                self.active_model_sync_status = "synced"
+                self.active_model_sync_message = (
+                    f"Loaded local weights {Path(resolved_local_path).name}"
+                )
+                if not os.getenv("PYTEST_CURRENT_TEST"):
+                    threading.Thread(
+                        target=preload_detector,
+                        args=(resolved_local_path,),
+                        daemon=True,
+                        name="model-deploy-prewarm",
+                    ).start()
+
+                target_norm = _normalize_model_path(resolved_local_path)
+                to_reload = []
+                for sess in self.manager.iter_sessions():
+                    if not sess.managed:
+                        continue
+                    if _normalize_model_path(sess.model_path) == target_norm:
+                        if self.active_model_version_id:
+                            sess.model_version_id = self.active_model_version_id
+                    elif sess.status in ("initializing", "running", "reconnecting"):
+                        to_reload.append(sess)
+
+                if to_reload:
+                    if async_reload:
+                        reloaded_sessions = len(to_reload)
+                        threading.Thread(
+                            target=self._reload_and_sync_background,
+                            args=(to_reload, resolved_local_path, self.active_model_version_id),
+                            daemon=True,
+                            name="model-hot-reload",
+                        ).start()
+                    else:
+                        reloaded_sessions = self._perform_session_reloads(
+                            to_reload,
                             resolved_local_path,
-                            reload_err,
+                            self.active_model_version_id,
                         )
 
-            logger.info(
-                "Applied deployed AI model sync (%s v%s, path=%s, reloaded=%d)",
-                self.active_model_version_id or "unknown",
-                self.active_model_version or "unknown",
-                Path(resolved_local_path).name,
-                reloaded_sessions,
-            )
+                logger.info(
+                    "Applied deployed AI model sync (%s v%s, path=%s, reloaded=%d)",
+                    self.active_model_version_id or "unknown",
+                    self.active_model_version or "unknown",
+                    Path(resolved_local_path).name,
+                    reloaded_sessions,
+                )
+                return {
+                    "applied": True,
+                    "status": self.active_model_sync_status,
+                    "trigger": trigger or EVENT_AI_MODEL_DEPLOYED,
+                    "version_id": self.active_model_version_id,
+                    "version": self.active_model_version,
+                    "model_path": resolved_local_path,
+                    "expected_model_path": self.active_model_expected_path,
+                    "reloaded_sessions": reloaded_sessions,
+                    "reason": "model_reloaded",
+                    "message": self.active_model_sync_message,
+                }
+
+            # Weights mới không khả dụng cục bộ -> giữ nguyên sess.model_version_id của weights đang chạy
+            if self.active_model_expected_path:
+                self.active_model_sync_status = "weights_missing"
+                self.active_model_sync_message = (
+                    f"Deployed version {self.active_model_version or self.active_model_version_id or 'unknown'} "
+                    f"references '{self.active_model_expected_path}', which is not available locally in {target_models_dir}"
+                )
+                logger.warning(
+                    "AI model deploy sync warning: %s",
+                    self.active_model_sync_message,
+                )
+            elif self.active_model_version_id:
+                self._loaded_model_version_id = self.active_model_version_id
+                self.active_model_sync_status = "synced"
+                self.active_model_sync_message = (
+                    f"Tracked active version {self.active_model_version or self.active_model_version_id} without local weight override"
+                )
+            else:
+                self.active_model_sync_status = "not_synced"
+                self.active_model_sync_message = "No active model version metadata provided"
+
             return {
-                "applied": True,
+                "applied": bool(self.active_model_version_id),
                 "status": self.active_model_sync_status,
                 "trigger": trigger or EVENT_AI_MODEL_DEPLOYED,
                 "version_id": self.active_model_version_id,
                 "version": self.active_model_version,
-                "model_path": resolved_local_path,
+                "model_path": self.active_model_path,
                 "expected_model_path": self.active_model_expected_path,
-                "reloaded_sessions": reloaded_sessions,
-                "reason": "model_reloaded",
+                "reloaded_sessions": 0,
+                "reason": "version_tracked_local_weights_unavailable",
                 "message": self.active_model_sync_message,
             }
 
-        for sess in self.manager.iter_sessions():
-            if self.active_model_version_id:
-                sess.model_version_id = self.active_model_version_id
-
-        if self.active_model_expected_path:
-            self.active_model_sync_status = "weights_missing"
-            self.active_model_sync_message = (
-                f"Deployed version {self.active_model_version or self.active_model_version_id or 'unknown'} "
-                f"references '{self.active_model_expected_path}', which is not available locally in {target_models_dir}"
-            )
-            logger.warning(
-                "AI model deploy sync warning: %s",
-                self.active_model_sync_message,
-            )
-        elif self.active_model_version_id:
-            self.active_model_sync_status = "synced"
-            self.active_model_sync_message = (
-                f"Tracked active version {self.active_model_version or self.active_model_version_id} without local weight override"
-            )
-        else:
-            self.active_model_sync_status = "not_synced"
-            self.active_model_sync_message = "No active model version metadata provided"
-
-        return {
-            "applied": bool(self.active_model_version_id),
-            "status": self.active_model_sync_status,
-            "trigger": trigger or EVENT_AI_MODEL_DEPLOYED,
-            "version_id": self.active_model_version_id,
-            "version": self.active_model_version,
-            "model_path": self.active_model_path,
-            "expected_model_path": self.active_model_expected_path,
-            "reloaded_sessions": 0,
-            "reason": "version_tracked_local_weights_unavailable",
-            "message": self.active_model_sync_message,
-        }
-
     def sync_active_model_once(self) -> Optional[Dict[str, Any]]:
-        """Truy vấn active model version từ Reporting Service và đồng bộ nội bộ."""
-        active = fetch_internal_active_model_version_sync()
-        if not active:
-            return None
-        return self.apply_deployed_model_sync(
-            version_id=active.get("id"),
-            version=active.get("version"),
-            model_path=active.get("modelPath"),
-            trigger="reporting_poll",
-        )
+        """Truy vấn active model version từ Reporting Service và đồng bộ nội bộ nếu có thay đổi."""
+        with self._sync_lock:
+            self._last_model_poll_monotonic = time.monotonic()
+            active = fetch_internal_active_model_version_sync()
+            if not active:
+                return None
+
+            raw_vid = active.get("id")
+            next_vid = str(raw_vid) if raw_vid and UUID_RE.match(str(raw_vid)) else None
+            raw_expected = active.get("modelPath")
+            next_expected = (
+                raw_expected.strip()
+                if isinstance(raw_expected, str) and raw_expected.strip()
+                else None
+            )
+            resolved_next = _resolve_safe_local_model_path(next_expected, self.models_dir)
+            same_resolved_state = (
+                resolved_next is None
+                if (self.active_model_sync_status == "weights_missing" or next_expected is None)
+                else resolved_next == self.active_model_path
+            )
+
+            if (
+                self.active_model_sync_status != "not_synced"
+                and next_vid == self.active_model_version_id
+                and next_expected == self.active_model_expected_path
+                and same_resolved_state
+            ):
+                self.last_model_sync_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                return {
+                    "applied": False,
+                    "status": self.active_model_sync_status,
+                    "trigger": "reporting_poll",
+                    "version_id": self.active_model_version_id,
+                    "version": self.active_model_version,
+                    "model_path": self.active_model_path,
+                    "expected_model_path": self.active_model_expected_path,
+                    "reloaded_sessions": 0,
+                    "reason": "unchanged",
+                    "message": self.active_model_sync_message,
+                }
+
+            return self.apply_deployed_model_sync(
+                version_id=next_vid,
+                version=active.get("version"),
+                model_path=next_expected,
+                trigger="reporting_poll",
+            )
 
     def flush_telemetry_once(self, force: bool = False) -> Dict[str, Any]:
         """Thu thập telemetry thực tế theo từng camera và đẩy về Reporting Service định kỳ."""
@@ -348,7 +441,7 @@ class CameraSyncManager:
         failed = 0
         for sess in self.manager.iter_sessions():
             drained = sess.drain_telemetry_batch(
-                default_model_version_id=self.active_model_version_id,
+                default_model_version_id=self.loaded_model_version_id,
             )
             if not drained:
                 continue
@@ -381,9 +474,16 @@ class CameraSyncManager:
                         dyn_limit,
                     )
 
-            # 1.5. Lấy thông tin model đang DEPLOYED từ Reporting Service nếu chưa đồng bộ
-            if self.enable_reporting_sync and self.active_model_version_id is None:
-                self.sync_active_model_once()
+            # 1.5. Đồng bộ định kỳ active model version từ Reporting Service (phòng khi HTTP deploy webhook trượt)
+            if self.enable_reporting_sync:
+                now_mono = time.monotonic()
+                poll_due = (
+                    self.active_model_version_id is None
+                    or self._last_model_poll_monotonic <= 0.0
+                    or (now_mono - self._last_model_poll_monotonic) >= self.model_poll_interval_s
+                )
+                if poll_due:
+                    self.sync_active_model_once()
 
             # 2. Nếu có sự kiện tồn đọng ở offline SQLite buffer, thử flush lại
             try:
@@ -530,7 +630,7 @@ class CameraSyncManager:
                         source=cam["streamUrl"],
                         site_id=cam.get("siteId"),
                         model_path=self.active_model_path,
-                        model_version_id=self.active_model_version_id,
+                        model_version_id=self.loaded_model_version_id,
                         target_fps=target_fps,
                         ai_fps=ai_fps,
                         roi_polygons=roi_polygons,
