@@ -383,6 +383,7 @@ def create_common_live_router(
             "site_id": session.site_id,
             "status": session.status,
             "managed": session.managed,
+            "dispatch_enabled": bool(getattr(session, "dispatch_enabled", False)),
             "model_path": session.model_path,
             "model_version_id": session.model_version_id,
             "reconnect_count": session.reconnect_count,

@@ -989,3 +989,35 @@ def test_live_allow_http_streams_permits_public_https_and_blocks_ssrf(prod_clien
             json={"camera_id": "CAM-SSRF-HTTPS", "source": bad_https},
         )
         assert res_bad.status_code == 400, (bad_https, res_bad.text)
+
+
+def test_get_live_stats_includes_dispatch_enabled(prod_client):
+    site_uuid = "0199a001-0000-7000-8000-0000000000aa"
+    admin_hdrs = _auth_headers(role="ADMIN")
+
+    with patch("app.live_engine.VideoReader"), patch("app.live_engine.Detector"):
+        try:
+            le.live_engine_manager.start_session(
+                camera_id="CAM-STATS-SANDBOX",
+                site_id=site_uuid,
+                source="0",
+                dispatch_enabled=False,
+                managed=False,
+            )
+            le.live_engine_manager.start_session(
+                camera_id="CAM-STATS-PROD",
+                site_id=site_uuid,
+                source="rtsp://u:p@10.0.0.10/live",
+                dispatch_enabled=True,
+                managed=True,
+            )
+
+            sandbox_res = prod_client.get("/api/live/CAM-STATS-SANDBOX/stats", headers=admin_hdrs)
+            assert sandbox_res.status_code == 200
+            assert sandbox_res.json()["dispatch_enabled"] is False
+
+            prod_res = prod_client.get("/api/live/CAM-STATS-PROD/stats", headers=admin_hdrs)
+            assert prod_res.status_code == 200
+            assert prod_res.json()["dispatch_enabled"] is True
+        finally:
+            le.live_engine_manager.stop_all()
