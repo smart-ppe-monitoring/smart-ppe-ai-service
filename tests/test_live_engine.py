@@ -279,6 +279,10 @@ def test_api_live_endpoints_flow():
             "enable_no_helmet": True,
             "enable_no_vest": True,
             "enable_restricted_area": True,
+            "confirmation_duration_s": 2.5,
+            "confirmation_duration_vest_s": 4.5,
+            "cooldown_s": 45.0,
+            "confidence_threshold": 0.72,
         }
         res = client.post("/api/live/start", json=start_payload)
         assert res.status_code == 200
@@ -286,7 +290,7 @@ def test_api_live_endpoints_flow():
         assert data["status"] == "started"
         assert data["camera_id"] == "CAM-E2E-TEST"
 
-        # 2. Query stats
+        # 2. Query stats (includes active_config)
         res_stats = client.get("/api/live/CAM-E2E-TEST/stats")
         assert res_stats.status_code == 200
         stats_data = res_stats.json()
@@ -294,17 +298,44 @@ def test_api_live_endpoints_flow():
         assert "metrics" in stats_data
         assert stats_data["metrics"]["target_fps"] == 25.0
         assert stats_data["metrics"]["ai_fps"] == 15.0
+        assert "active_config" in stats_data
+        ac = stats_data["active_config"]
+        assert ac["target_fps"] == 25.0
+        assert ac["ai_fps"] == 15.0
+        assert ac["confirmation_duration_s"] == 2.5
+        assert ac["confirmation_duration_vest_s"] == 4.5
+        assert ac["cooldown_s"] == 45.0
+        assert ac["confidence_threshold"] == 0.72
+        assert ac["enable_no_helmet"] is True
+        assert ac["enable_no_vest"] is True
+        assert ac["enable_restricted_area"] is True
+        assert ac["enable_scene_cut"] is True
+        assert ac["model_path"]
 
-        # 3. Hot-update config
+        # 3. Hot-update config & verify /stats active_config reflects update
         patch_payload = {
             "target_fps": 20.0,
             "ai_fps": 10.0,
+            "cooldown_s": 18.0,
+            "confidence_threshold": 0.65,
+            "confirmation_duration_s": 1.5,
+            "confirmation_duration_vest_s": 3.5,
         }
         res_patch = client.patch("/api/live/CAM-E2E-TEST/config", json=patch_payload)
         assert res_patch.status_code == 200
         patch_data = res_patch.json()
         assert patch_data["target_fps"] == 20.0
         assert patch_data["ai_fps"] == 10.0
+
+        res_stats_after = client.get("/api/live/CAM-E2E-TEST/stats")
+        assert res_stats_after.status_code == 200
+        ac_after = res_stats_after.json()["active_config"]
+        assert ac_after["target_fps"] == 20.0
+        assert ac_after["ai_fps"] == 10.0
+        assert ac_after["cooldown_s"] == 18.0
+        assert ac_after["confidence_threshold"] == 0.65
+        assert ac_after["confirmation_duration_s"] == 1.5
+        assert ac_after["confirmation_duration_vest_s"] == 3.5
 
         # 4. List active sessions
         res_list = client.get("/api/live/sessions")
@@ -430,4 +461,160 @@ def test_live_stream_vest_confirmation_duration_4s():
     assert rec["person_id"] == 11
     assert rec["violation_type"] == VIOLATION_NO_VEST
     assert rec["duration_s"] >= 4.0
+
+
+def test_dynamic_cooldown_duration_ms_in_build_violation_event_and_live_dispatch(tmp_path, monkeypatch):
+    """Verify _build_violation_event and LiveStreamSession dispatch use dynamic session/pipeline cooldown_s."""
+    from app import config
+    from app.main import _build_violation_event
+
+    monkeypatch.setattr(config, "EVIDENCE_DIR", str(tmp_path))
+
+    p_det = Detection(class_name="person", confidence=0.94, bbox=(20, 20, 120, 220), track_id=5)
+    ev = MagicMock(
+        event_id="b1c2d3e4f5a6",
+        camera_id="CAM-COOLDOWN",
+        person_track_id=5,
+        canonical_person_id=5,
+        violation_type=VIOLATION_NO_HELMET,
+        start_t=1.0,
+        confirmed_t=3.0,
+        duration_s=2.0,
+        reference_frame=None,
+        reference_bbox=None,
+        reference_type="COMPLIANT",
+    )
+
+    # 1. Explicit cooldown_s overrides static config.COOLDOWN_DURATION_S
+    built_custom = _build_violation_event(
+        ev=ev,
+        frame_w=640,
+        frame_h=480,
+        snapshot_url="http://localhost:8893/evidences/SITE-01/CAM-COOLDOWN/b1c2d3e4f5a6.jpg",
+        all_detections=[p_det],
+        model_name="yolo11s.pt",
+        cooldown_s=12.5,
+    )
+    assert built_custom.metadata.cooldownDurationMs == 12500
+
+    # 2. Default fallback when cooldown_s is None matches config.COOLDOWN_DURATION_S * 1000
+    built_default = _build_violation_event(
+        ev=ev,
+        frame_w=640,
+        frame_h=480,
+        snapshot_url="http://localhost:8893/evidences/SITE-01/CAM-COOLDOWN/b1c2d3e4f5a6.jpg",
+        all_detections=[p_det],
+        model_name="yolo11s.pt",
+    )
+    assert built_default.metadata.cooldownDurationMs == int(config.COOLDOWN_DURATION_S * 1000)
+
+    # 3. LiveStreamSession dispatches ViolationEvent with its active/hot-updated cooldown_s
+    session = LiveStreamSession(
+        camera_id="CAM-COOLDOWN",
+        source=0,
+        cooldown_s=45.0,
+        dispatch_enabled=True,
+    )
+    session.update_config(cooldown_s=15.0)
+
+    captured_events = []
+    frame_viol = np.full((120, 160, 3), 60, dtype=np.uint8)
+    with patch("app.storage.minio_client.upload_snapshot", side_effect=RuntimeError("offline")), \
+         patch("app.live_engine.dispatch_event", side_effect=lambda evt, sync=True: captured_events.append(evt) or "http"):
+        session._dispatch_evidence_async(frame_viol, [p_det], ev, 160, 120, frame_num=10)
+
+    assert len(captured_events) == 1
+    assert captured_events[0].metadata.cooldownDurationMs == 15000
+
+    # 4. Non-finite cooldown_s falls back safely to config.COOLDOWN_DURATION_S * 1000
+    built_nan = _build_violation_event(
+        ev=ev,
+        frame_w=640,
+        frame_h=480,
+        snapshot_url="http://localhost:8893/evidences/SITE-01/CAM-COOLDOWN/b1c2d3e4f5a6.jpg",
+        all_detections=[p_det],
+        model_name="yolo11s.pt",
+        cooldown_s=float("nan"),
+    )
+    assert built_nan.metadata.cooldownDurationMs == int(config.COOLDOWN_DURATION_S * 1000)
+
+    # 5. LiveStreamSession.__init__ defaults cooldown_s to config.COOLDOWN_DURATION_S & clamps confidence
+    monkeypatch.setattr(config, "COOLDOWN_DURATION_S", 75)
+    sess_default = LiveStreamSession(camera_id="CAM-DEF", source=0, confidence_threshold=2.0)
+    assert sess_default.cooldown_s == 75.0
+    assert sess_default.confidence_threshold == 1.0
+
+
+def test_run_pipeline_emits_dynamic_cooldown_duration_ms(tmp_path, monkeypatch):
+    """Verify run_pipeline() passes SafetyRulesConfig.cooldown_s into ViolationEvent.metadata.cooldownDurationMs."""
+    from app import config
+    from app import main as main_mod
+    from app.clients.backend_client import SafetyRulesConfig
+    from app.rules.deduplication import ViolationEvent as DedupEvent
+
+    monkeypatch.setattr(config, "EVIDENCE_DIR", str(tmp_path))
+    monkeypatch.setattr(config, "SAVE_OUTPUT_VIDEO", False)
+    monkeypatch.setattr(main_mod, "_shutdown_requested", False)
+
+    fake_frame = np.full((120, 160, 3), 80, dtype=np.uint8)
+    p_det = Detection(class_name="person", confidence=0.95, bbox=(20, 20, 100, 110), track_id=3)
+    dedup_ev = DedupEvent(
+        event_id="c1d2e3f4a5b6",
+        camera_id="CAM-PIPE",
+        person_track_id=3,
+        canonical_person_id=3,
+        violation_type=VIOLATION_NO_HELMET,
+        start_t=0.0,
+        confirmed_t=2.0,
+        duration_s=2.0,
+    )
+
+    fake_reader = MagicMock()
+    fake_reader.is_stream = False
+    fake_reader.fps = 25.0
+    fake_reader.size = (160, 120)
+    fake_reader.__enter__.return_value = fake_reader
+    fake_reader.__iter__.return_value = [(1, fake_frame)]
+
+    fake_detector = MagicMock()
+    fake_detector.model_path = "yolo11s.pt"
+    fake_detector.device = "cpu"
+    fake_detector.conf = 0.77
+    fake_detector.load.return_value = fake_detector
+    fake_detector.detect.return_value = [p_det]
+
+    dispatched_events = []
+    fake_rules = SafetyRulesConfig(
+        confidence=0.77,
+        helmet_confirmation_s=2.0,
+        vest_confirmation_s=4.0,
+        cooldown_s=77,
+    )
+
+    with patch("app.main.VideoReader", return_value=fake_reader), \
+         patch("app.main.Detector", return_value=fake_detector), \
+         patch("app.main.ViolationConfirmation") as mock_conf_cls, \
+         patch("app.main.ViolationDeduplicator") as mock_dedup_cls, \
+         patch("app.main.save_evidence") as mock_save_ev, \
+         patch("app.main.dispatch_event", side_effect=lambda evt: dispatched_events.append(evt) or "http"), \
+         patch("app.main.flush_offline_buffer", return_value=0), \
+         patch("app.main.flush_producer"):
+        mock_conf_cls.return_value.update.return_value = []
+        mock_dedup_cls.return_value.filter.return_value = [dedup_ev]
+        mock_save_ev.return_value = MagicMock(
+            status="saved",
+            path=str(tmp_path / "c1d2e3f4a5b6.jpg"),
+            reference_path="",
+        )
+
+        rc = main_mod.run_pipeline(
+            source="demo.mp4",
+            camera_id="CAM-PIPE",
+            out_dir=str(tmp_path),
+            rules=fake_rules,
+        )
+
+    assert rc == 0
+    assert len(dispatched_events) == 1
+    assert dispatched_events[0].metadata.cooldownDurationMs == 77000
 

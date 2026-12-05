@@ -377,6 +377,23 @@ def create_common_live_router(
         if not session:
             raise HTTPException(404, f"Không tìm thấy phiên phát cho camera {camera_id}")
         _assert_session_access(session, auth, enforce_auth)
+        active_config = (
+            session.get_active_config()
+            if callable(getattr(session, "get_active_config", None))
+            else {
+                "model_path": getattr(session, "model_path", None),
+                "target_fps": getattr(session, "target_fps", None),
+                "ai_fps": getattr(session, "ai_fps", None),
+                "confidence_threshold": getattr(session, "confidence_threshold", None),
+                "confirmation_duration_s": getattr(session, "confirmation_duration_s", None),
+                "confirmation_duration_vest_s": getattr(session, "confirmation_duration_vest_s", None),
+                "cooldown_s": getattr(session, "cooldown_s", None),
+                "enable_no_helmet": getattr(session, "enable_no_helmet", None),
+                "enable_no_vest": getattr(session, "enable_no_vest", None),
+                "enable_restricted_area": getattr(session, "enable_restricted_area", None),
+                "enable_scene_cut": getattr(session, "enable_scene_cut", None),
+            }
+        )
         return {
             "camera_id": session.camera_id,
             "camera_uuid": session.camera_uuid,
@@ -389,6 +406,7 @@ def create_common_live_router(
             "reconnect_count": session.reconnect_count,
             "error": session.error_message,
             "metrics": session.metrics,
+            "active_config": active_config,
             "recent_violations": session.recent_violations,
         }
 

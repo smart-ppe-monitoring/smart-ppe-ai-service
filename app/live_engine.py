@@ -274,7 +274,7 @@ class LiveStreamSession:
         roi_polygons: Optional[List[Any]] = None,
         confirmation_duration_s: float = 2.0,
         confirmation_duration_vest_s: Optional[float] = None,
-        cooldown_s: float = 30.0,
+        cooldown_s: Optional[float] = None,
         confidence_threshold: Optional[float] = None,
         enable_no_helmet: bool = True,
         enable_no_vest: bool = True,
@@ -305,9 +305,16 @@ class LiveStreamSession:
             MIN_CONFIRMATION_DURATION_S,
             float(confirmation_duration_vest_s if confirmation_duration_vest_s is not None else config.CONFIRMATION_DURATION_VEST_S)
         )
-        self.cooldown_s = max(1.0, float(cooldown_s))
-        self.confidence_threshold = float(
-            confidence_threshold if confidence_threshold is not None else config.CONFIDENCE_THRESHOLD
+        self.cooldown_s = max(
+            1.0,
+            float(cooldown_s if cooldown_s is not None else config.COOLDOWN_DURATION_S),
+        )
+        self.confidence_threshold = max(
+            0.05,
+            min(
+                1.0,
+                float(confidence_threshold if confidence_threshold is not None else config.CONFIDENCE_THRESHOLD),
+            ),
         )
         self.enable_no_helmet = bool(enable_no_helmet)
         self.enable_no_vest = bool(enable_no_vest)
@@ -444,6 +451,23 @@ class LiveStreamSession:
             self.enable_no_helmet, self.enable_no_vest, self.enable_restricted_area, self.enable_scene_cut
         )
 
+    def get_active_config(self) -> Dict[str, Any]:
+        """Trả về cấu hình đang áp dụng thực tế của phiên (thread-safe)."""
+        with self._lock:
+            return {
+                "model_path": self.model_path,
+                "target_fps": self.target_fps,
+                "ai_fps": self.ai_fps,
+                "confidence_threshold": self.confidence_threshold,
+                "confirmation_duration_s": self.confirmation_duration_s,
+                "confirmation_duration_vest_s": self.confirmation_duration_vest_s,
+                "cooldown_s": self.cooldown_s,
+                "enable_no_helmet": self.enable_no_helmet,
+                "enable_no_vest": self.enable_no_vest,
+                "enable_restricted_area": self.enable_restricted_area,
+                "enable_scene_cut": self.enable_scene_cut,
+            }
+
     def start(self):
         """Khởi động tiến trình đọc video và suy luận AI trong background thread."""
         if self._thread and self._thread.is_alive():
@@ -562,6 +586,7 @@ class LiveStreamSession:
         frame_h: int,
         person_states_copy: Optional[list] = None,
         frame_num: int = 0,
+        cooldown_s: Optional[float] = None,
     ):
         """Lưu ảnh đối chứng (Before) & ảnh vi phạm (After) và bắn sự kiện trên background thread."""
         t_start = time.time()
@@ -720,6 +745,12 @@ class LiveStreamSession:
                 if self.camera_uuid and UUID_RE.match(self.camera_uuid)
                 else (self.camera_id if UUID_RE.match(self.camera_id) else None)
             )
+            if cooldown_s is None:
+                with self._lock:
+                    effective_cooldown_s = float(self.cooldown_s)
+            else:
+                effective_cooldown_s = float(cooldown_s)
+
             contract_event = _build_violation_event(
                 ev=ev,
                 frame_w=frame_w,
@@ -736,6 +767,7 @@ class LiveStreamSession:
                 reference_object_key=ref_object_key,
                 checksum=snap_checksum,
                 reference_checksum=ref_checksum,
+                cooldown_s=effective_cooldown_s,
             )
 
             # 5. Dispatch Kafka / HTTP / Offline Buffer
@@ -832,10 +864,21 @@ class LiveStreamSession:
         """Thực thi 1 bước suy luận AI (YOLO + Association + Safety Rules + Confirmation + Evidence)."""
         frame_h, frame_w = frame.shape[:2]
 
+        # Snapshot cấu hình nhất quán cho toàn bộ 1 bước AI (tránh race giữa update_config & dispatch)
+        with self._lock:
+            conf_snap = float(self.confidence_threshold)
+            cooldown_snap = float(self.cooldown_s)
+            confirm_helmet_snap = float(self.confirmation_duration_s)
+            confirm_vest_snap = float(self.confirmation_duration_vest_s)
+            enable_no_helmet_snap = bool(self.enable_no_helmet)
+            enable_no_vest_snap = bool(self.enable_no_vest)
+            enable_restricted_area_snap = bool(self.enable_restricted_area)
+            roi_snap = list(self.roi_polygons)
+
         # Đồng bộ nóng ngưỡng tin cậy & thời gian cooldown nếu Safety Rules vừa được cập nhật
         if hasattr(detector, "conf"):
-            detector.conf = self.confidence_threshold
-        dedup.cooldown_s = float(self.cooldown_s)
+            detector.conf = conf_snap
+        dedup.cooldown_s = cooldown_snap
 
         # Bước 2a: Detection + Tracking (YOLO + ByteTrack)
         t_infer_start = time.perf_counter()
@@ -847,24 +890,24 @@ class LiveStreamSession:
         t_rule_start = time.perf_counter()
         self._stabilize_person_tracks(detections, t_frame_s)
         associations = associate(detections)
-        pixel_roi = resolve_roi_polygons_for_frame(self.roi_polygons, frame_w, frame_h)
+        pixel_roi = resolve_roi_polygons_for_frame(roi_snap, frame_w, frame_h)
         person_states = evaluate_safety(
             detections=detections,
             associations=associations,
             frame_w=frame_w,
             frame_h=frame_h,
-            enable_no_helmet=self.enable_no_helmet,
-            enable_no_vest=self.enable_no_vest,
+            enable_no_helmet=enable_no_helmet_snap,
+            enable_no_vest=enable_no_vest_snap,
             roi_polygons=pixel_roi,
-            enable_restricted_area=self.enable_restricted_area,
+            enable_restricted_area=enable_restricted_area_snap,
         )
 
         # Đồng bộ ngưỡng thời gian xác nhận nếu người dùng cập nhật nóng
-        confirmation.duration_s = self.confirmation_duration_s
+        confirmation.duration_s = confirm_helmet_snap
         confirmation.duration_map = {
-            VIOLATION_NO_HELMET: self.confirmation_duration_s,
-            VIOLATION_NO_VEST: self.confirmation_duration_vest_s,
-            VIOLATION_RESTRICTED_AREA: self.confirmation_duration_s,
+            VIOLATION_NO_HELMET: confirm_helmet_snap,
+            VIOLATION_NO_VEST: confirm_vest_snap,
+            VIOLATION_RESTRICTED_AREA: confirm_helmet_snap,
         }
 
         # Bảo vệ chuỗi vi phạm & ảnh đối chứng trước hiện tượng nhấp nháy mất bbox 1-2 frame (<0.6s)
@@ -919,7 +962,7 @@ class LiveStreamSession:
             states_snap = list(person_states)
             self._evidence_executor.submit(
                 self._dispatch_evidence_async,
-                frame_snap, dets_snap, ev, frame_w, frame_h, states_snap, frame_num,
+                frame_snap, dets_snap, ev, frame_w, frame_h, states_snap, frame_num, cooldown_snap,
             )
 
     def drain_telemetry_batch(

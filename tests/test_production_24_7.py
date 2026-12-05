@@ -1008,6 +1008,10 @@ def test_get_live_stats_includes_dispatch_enabled(prod_client):
                 camera_id="CAM-STATS-PROD",
                 site_id=site_uuid,
                 source="rtsp://u:p@10.0.0.10/live",
+                confidence_threshold=0.72,
+                confirmation_duration_s=2.5,
+                confirmation_duration_vest_s=4.5,
+                cooldown_s=60.0,
                 dispatch_enabled=True,
                 managed=True,
             )
@@ -1015,9 +1019,25 @@ def test_get_live_stats_includes_dispatch_enabled(prod_client):
             sandbox_res = prod_client.get("/api/live/CAM-STATS-SANDBOX/stats", headers=admin_hdrs)
             assert sandbox_res.status_code == 200
             assert sandbox_res.json()["dispatch_enabled"] is False
+            assert "active_config" in sandbox_res.json()
 
             prod_res = prod_client.get("/api/live/CAM-STATS-PROD/stats", headers=admin_hdrs)
             assert prod_res.status_code == 200
-            assert prod_res.json()["dispatch_enabled"] is True
+            prod_body = prod_res.json()
+            assert prod_body["dispatch_enabled"] is True
+            assert prod_body["active_config"]["confidence_threshold"] == 0.72
+            assert prod_body["active_config"]["confirmation_duration_s"] == 2.5
+            assert prod_body["active_config"]["confirmation_duration_vest_s"] == 4.5
+            assert prod_body["active_config"]["cooldown_s"] == 60.0
+
+            patch_res = prod_client.patch(
+                "/api/live/CAM-STATS-PROD/config",
+                headers=admin_hdrs,
+                json={"confidence_threshold": 0.65, "cooldown_s": 25.0},
+            )
+            assert patch_res.status_code == 200
+            prod_after = prod_client.get("/api/live/CAM-STATS-PROD/stats", headers=admin_hdrs).json()
+            assert prod_after["active_config"]["confidence_threshold"] == 0.65
+            assert prod_after["active_config"]["cooldown_s"] == 25.0
         finally:
             le.live_engine_manager.stop_all()

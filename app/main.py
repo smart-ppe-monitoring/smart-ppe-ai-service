@@ -11,6 +11,7 @@ import argparse
 import asyncio
 from datetime import datetime, timezone
 import logging
+import math
 import os
 import re
 from pathlib import Path
@@ -95,6 +96,7 @@ def _build_violation_event(
     reference_object_key: Optional[str] = None,
     checksum: Optional[str] = None,
     reference_checksum: Optional[str] = None,
+    cooldown_s: Optional[float] = None,
 ) -> ViolationEvent:
     """Build a Contract 2.1.0-PPE-STABLE compliant ViolationEvent."""
     v_type = _map_violation_type(ev.violation_type)
@@ -163,6 +165,11 @@ def _build_violation_event(
     )
 
     now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+    resolved_cooldown_s = float(config.COOLDOWN_DURATION_S)
+    if cooldown_s is not None:
+        candidate_cooldown = float(cooldown_s)
+        if math.isfinite(candidate_cooldown):
+            resolved_cooldown_s = candidate_cooldown
 
     return ViolationEvent(
         cameraCode=ev.camera_id,
@@ -190,7 +197,7 @@ def _build_violation_event(
         ),
         metadata=EventMetadata(
             confirmedDurationMs=int(ev.duration_s * 1000),
-            cooldownDurationMs=int(config.COOLDOWN_DURATION_S * 1000),
+            cooldownDurationMs=max(0, int(round(resolved_cooldown_s * 1000))),
             model=model_name,
             contractVersion=CONTRACT_VERSION,
         ),
@@ -405,6 +412,7 @@ def run_pipeline(
                         reference_snapshot_url=reference_snapshot_url,
                         all_detections=detections,
                         model_name=model_name,
+                        cooldown_s=cooldown_duration,
                     )
 
                     # 4. Dispatch via Kafka -> HTTP fallback -> Offline Buffer
