@@ -167,14 +167,23 @@ def resolve_model_path(model_name: Optional[str], models_dir: Path) -> Optional[
 def scan_models_from_disk(models_dir: Path) -> list[dict]:
     available = []
     if models_dir.exists():
-        for p in models_dir.glob("*.pt"):
-            if p.stat().st_size > 1000:
-                available.append({
-                    "name": p.stem,
-                    "path": f"models/{p.name}",
-                    "size_mb": round(p.stat().st_size / (1024 * 1024), 1),
-                    "is_default": "yolo11m" in p.name,
-                })
+        pt_files = [p for p in models_dir.glob("*.pt") if p.stat().st_size > 1000]
+        names = {p.name for p in pt_files}
+        configured_name = Path(config.YOLO_MODEL_PATH).name if config.YOLO_MODEL_PATH else ""
+        if configured_name in names:
+            default_name = configured_name
+        elif "yolo11s_joint_phase3.pt" in names:
+            default_name = "yolo11s_joint_phase3.pt"
+        else:
+            default_name = ""
+
+        for p in pt_files:
+            available.append({
+                "name": p.stem,
+                "path": f"models/{p.name}",
+                "size_mb": round(p.stat().st_size / (1024 * 1024), 1),
+                "is_default": p.name == default_name,
+            })
     available.sort(key=lambda x: (not x["is_default"], x["name"]))
     return available
 

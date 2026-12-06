@@ -618,3 +618,26 @@ def test_run_pipeline_emits_dynamic_cooldown_duration_ms(tmp_path, monkeypatch):
     assert len(dispatched_events) == 1
     assert dispatched_events[0].metadata.cooldownDurationMs == 77000
 
+
+def test_scan_models_from_disk_defaults_to_yolo11s_joint_phase3(tmp_path, monkeypatch):
+    """Default model from GET /api/models must follow config.YOLO_MODEL_PATH / yolo11s_joint_phase3.pt, never hardcoded yolo11m."""
+    from app import config
+    from app.live_api import scan_models_from_disk
+
+    for fname in ("yolo11m-best.pt", "yolo11s_joint_phase3.pt"):
+        f = tmp_path / fname
+        f.write_bytes(b"\x00" * 2048)
+
+    monkeypatch.setattr(config, "YOLO_MODEL_PATH", "models/yolo11s_joint_phase3.pt")
+    models = scan_models_from_disk(tmp_path)
+    by_name = {m["name"]: m for m in models}
+    assert by_name["yolo11s_joint_phase3"]["is_default"] is True
+    assert by_name["yolo11m-best"]["is_default"] is False
+    assert models[0]["name"] == "yolo11s_joint_phase3"
+
+    # When configured YOLO_MODEL_PATH does not exist on disk, fallback to yolo11s_joint_phase3.pt
+    monkeypatch.setattr(config, "YOLO_MODEL_PATH", "models/nonexistent.pt")
+    models_fb = scan_models_from_disk(tmp_path)
+    assert models_fb[0]["name"] == "yolo11s_joint_phase3"
+    assert models_fb[0]["is_default"] is True
+
