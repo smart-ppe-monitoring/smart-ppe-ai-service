@@ -95,7 +95,7 @@ class ProductionLiveStartRequest(BaseModel):
     enable_no_helmet: bool = True
     enable_no_vest: bool = True
     enable_restricted_area: bool = True
-    enable_scene_cut: bool = True
+    enable_scene_cut: bool = False
     auto_reconnect: bool = True
     loop_on_eof: bool = True
 

@@ -675,8 +675,9 @@ def test_loop_on_eof_uses_monotonic_timestamps_and_suppresses_duplicate_spam():
     from app.constants import VIOLATION_NO_HELMET
     from app.detection.adapter import PERSON
 
-    # 1. Verify ViolationDeduplicator camera-level cooldown across EOF loops & track ID changes
-    dedup = ViolationDeduplicator(camera_id="CAM-LOOP", cooldown_s=120.0, camera_level_cooldown=False)
+    # 1. Verify ViolationDeduplicator enforces cooldown strictly per (camera, canonical_person_id, violation_type)
+    # without suppressing a second distinct worker in the same camera (D08 compliance)
+    dedup = ViolationDeduplicator(camera_id="CAM-LOOP", cooldown_s=120.0)
     confirmed = [
         SimpleNamespace(
             person_track_id=1,
@@ -690,9 +691,13 @@ def test_loop_on_eof_uses_monotonic_timestamps_and_suppresses_duplicate_spam():
     ev1 = dedup.filter(confirmed, det_loop1, t=2.0)
     assert len(ev1) == 1
 
-    # Simulate EOF loop restart: new track_id=99 at different bbox, time advanced monotonically to 14.0s
+    # Same canonical person re-offending within cooldown (at 14.0s < 120.0s) MUST be suppressed
+    ev1_dup = dedup.filter(confirmed, det_loop1, t=14.0)
+    assert len(ev1_dup) == 0, "Duplicate violation for the same person within cooldown must be suppressed"
+
+    # Simulate another distinct person (different bbox, different track_id=99) violating within <120s -> MUST emit
     dedup.enable_camera_level_cooldown()
-    confirmed_loop2 = [
+    confirmed_other = [
         SimpleNamespace(
             person_track_id=99,
             violation_type=VIOLATION_NO_HELMET,
@@ -701,12 +706,12 @@ def test_loop_on_eof_uses_monotonic_timestamps_and_suppresses_duplicate_spam():
             duration_s=2.0,
         )
     ]
-    det_loop2 = [SimpleNamespace(class_name=PERSON, track_id=99, bbox=(400, 10, 470, 200))]
-    ev2 = dedup.filter(confirmed_loop2, det_loop2, t=14.0)
-    assert len(ev2) == 0, "Duplicate violation within cooldown across EOF loop must be suppressed"
+    det_other = [SimpleNamespace(class_name=PERSON, track_id=99, bbox=(400, 10, 470, 200))]
+    ev2 = dedup.filter(confirmed_other, det_other, t=14.0)
+    assert len(ev2) == 1, "Distinct person violating in same camera must NOT be suppressed by camera_level_cooldown"
 
-    # After cooldown expires (t=125.0s > 2.0 + 120.0), alert is allowed again
-    ev3 = dedup.filter(confirmed_loop2, det_loop2, t=125.0)
+    # Same canonical person after cooldown expires (t=125.0s > 2.0 + 120.0) -> allowed again
+    ev3 = dedup.filter(confirmed, det_loop1, t=125.0)
     assert len(ev3) == 1
 
     # 2. Verify LiveStreamSession._run_loop preserves monotonic t_frame_s across VideoReader EOF restarts

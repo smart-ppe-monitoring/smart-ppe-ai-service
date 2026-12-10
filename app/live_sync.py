@@ -641,7 +641,7 @@ class CameraSyncManager:
                         enable_no_helmet=eff_no_helmet,
                         enable_no_vest=eff_no_vest,
                         enable_restricted_area=eff_restricted,
-                        enable_scene_cut=True,
+                        enable_scene_cut=False,
                         dispatch_enabled=self.dispatch_enabled,
                         auto_reconnect=True,
                         loop_on_eof=True,

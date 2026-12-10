@@ -310,6 +310,7 @@ def run_pipeline(
                     logger.info("Scene cut detected at frame %d — resetting tracker and confirmation states", num)
                     detector.reset_tracker()
                     confirmation.reset()
+                    dedup.on_tracker_reset()
                 n_frames += 1
                 t0 = time.time()
                 detections = detector.detect(frame)
@@ -360,6 +361,7 @@ def run_pipeline(
                                 site_code=config.SITE_CODE,
                                 camera_code=ev.camera_id,
                                 track_id=ev.person_track_id,
+                                suffix=ev.event_id,
                             )
                             logger.info("Uploaded snapshot to MinIO: %s", snapshot_url)
                             # SEC-18: Cleanup local evidence file once successfully uploaded to MinIO
@@ -382,7 +384,7 @@ def run_pipeline(
                                 site_code=config.SITE_CODE,
                                 camera_code=ev.camera_id,
                                 track_id=ev.person_track_id,
-                                suffix="ref",
+                                suffix=f"{ev.event_id}_ref",
                             )
                             logger.info("Uploaded reference snapshot to MinIO: %s", reference_snapshot_url)
                             try:

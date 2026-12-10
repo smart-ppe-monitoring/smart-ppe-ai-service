@@ -563,10 +563,13 @@ class LiveStreamSession:
                     lx1, ly1, lx2, ly2 = last_bbox
                     lcx, lcy = (lx1 + lx2) / 2.0, (ly1 + ly2) / 2.0
                     lh = max(1.0, float(ly2 - ly1))
+                    bw = max(1.0, float(bx2 - bx1))
+                    lw = max(1.0, float(lx2 - lx1))
                     dist = ((cx - lcx) ** 2 + (cy - lcy) ** 2) ** 0.5
                     ref_h = max(bh, lh)
                     h_ratio = min(bh, lh) / ref_h
-                    if dist <= 0.55 * ref_h and h_ratio >= 0.65 and dist < best_dist:
+                    aspect_diff = abs((bw / bh) - (lw / lh))
+                    if dist <= 0.55 * ref_h and h_ratio >= 0.65 and aspect_diff < 0.20 and dist < best_dist:
                         best_sid = sid
                         best_dist = dist
                 stable_id = best_sid if best_sid is not None else raw_id
@@ -910,13 +913,13 @@ class LiveStreamSession:
             VIOLATION_RESTRICTED_AREA: confirm_helmet_snap,
         }
 
-        # Bảo vệ chuỗi vi phạm & ảnh đối chứng trước hiện tượng nhấp nháy mất bbox 1-2 frame (<0.6s)
+        # Bảo vệ chuỗi vi phạm & ảnh đối chứng trước hiện tượng che khuất/nhấp nháy ngắn (<1.5s)
         present_pids = {s.person_track_id for s in person_states}
         active_streak_pids = {key[0] for key in confirmation._streaks.keys()}
         person_states_for_conf = list(person_states)
         for pid in active_streak_pids - present_pids:
             dt_miss = t_frame_s - self._track_last_seen.get(pid, -999.0)
-            if 0.0 <= dt_miss <= 0.6:
+            if 0.0 <= dt_miss <= 1.5:
                 person_states_for_conf.append(PersonState(pid, STATE_UNKNOWN, reason="transient_miss"))
 
         # Bước 2c: Temporal Confirmation & Deduplication
@@ -1233,6 +1236,7 @@ class LiveStreamSession:
                 last_ai_submit_t = 0.0
                 last_frame_tick = time.perf_counter()
                 live_stream_start_mono: Optional[float] = None
+                video_elapsed_s = 0.0
 
                 try:
                     with reader:
@@ -1242,6 +1246,12 @@ class LiveStreamSession:
 
                             self.frame_number += 1
                             self.last_frame_at = time.time()
+
+                            raw_fps = float(getattr(reader, "fps", 0.0) or 0.0)
+                            reader_fps = raw_fps if 0.0 < raw_fps <= 240.0 else 25.0
+                            eff_fps = self.target_fps if needs_pacing else reader_fps
+                            if not is_live_cctv and frame_num > 1:
+                                video_elapsed_s += 1.0 / max(1.0, eff_fps)
 
                             if needs_pacing and frame_num > 1:
                                 expected_interval = 1.0 / self.target_fps
@@ -1259,6 +1269,7 @@ class LiveStreamSession:
                                 except Exception:
                                     pass
                                 confirmation.reset()
+                                dedup.on_tracker_reset()
                                 self._track_alias.clear()
                                 self._track_last_bbox.clear()
                                 self._track_last_seen.clear()
@@ -1286,10 +1297,7 @@ class LiveStreamSession:
                                         3,
                                     )
                                 else:
-                                    raw_fps = float(getattr(reader, "fps", 0.0) or 0.0)
-                                    reader_fps = raw_fps if 0.0 < raw_fps <= 240.0 else 25.0
-                                    eff_fps = self.target_fps if needs_pacing else reader_fps
-                                    t_frame_s = round(loop_time_offset_s + (frame_num - 1) / eff_fps, 3)
+                                    t_frame_s = round(loop_time_offset_s + video_elapsed_s, 3)
                                 last_t_frame_s = max(last_t_frame_s, t_frame_s)
                                 if run_ai_inline:
                                     self._process_ai_step(
@@ -1315,6 +1323,7 @@ class LiveStreamSession:
 
                 # Quyết định tiếp tục vòng đời 24/7 khi stream rớt hoặc video EOF
                 confirmation.reset()
+                dedup.on_tracker_reset()
                 self._track_alias.clear()
                 self._track_last_bbox.clear()
                 self._track_last_seen.clear()
@@ -1324,7 +1333,6 @@ class LiveStreamSession:
                         last_t_frame_s + (1.0 / max(1.0, self.target_fps)),
                         3,
                     )
-                    dedup.enable_camera_level_cooldown()
                     logger.info(
                         "[%s] Video EOF reached, restarting 24/7 loop (offset=%.3fs)",
                         self.camera_id,

@@ -20,9 +20,11 @@ import numpy as np
 class SceneCutDetector:
     """Bộ phát hiện chuyển cảnh siêu nhẹ dựa trên độ biến thiên cường độ xám."""
 
-    def __init__(self, threshold: float = 35.0, sample_size=(160, 90)):
+    def __init__(self, threshold: float = 35.0, sample_size=(160, 90), cooldown_frames: int = 12):
         self.threshold = float(threshold)
         self.sample_size = sample_size
+        self.cooldown_frames = max(0, int(cooldown_frames))
+        self._frames_since_cut: int = self.cooldown_frames
         self._prev_small_gray: Optional[np.ndarray] = None
 
     def check(self, frame: np.ndarray) -> bool:
@@ -30,6 +32,7 @@ class SceneCutDetector:
 
         Thực thi siêu nhẹ (< 0.2ms) do downsample về độ phân giải thấp (160x90).
         Bảo vệ phòng thủ chống frame rỗng, kích thước bất thường hoặc lỗi định dạng kênh màu.
+        Áp dụng debounce theo cooldown_frames để tránh kích hoạt reset liên tiếp khi chuyển cảnh/pan.
         """
         if frame is None or getattr(frame, "size", 0) == 0 or len(getattr(frame, "shape", ())) < 2:
             return False
@@ -43,11 +46,13 @@ class SceneCutDetector:
             else:
                 return False
 
+            self._frames_since_cut += 1
             is_cut = False
             if self._prev_small_gray is not None:
                 diff = float(np.mean(np.abs(gray.astype(np.float32) - self._prev_small_gray.astype(np.float32))))
-                if diff >= self.threshold:
+                if diff >= self.threshold and self._frames_since_cut >= self.cooldown_frames:
                     is_cut = True
+                    self._frames_since_cut = 0
             self._prev_small_gray = gray
             return is_cut
         except Exception:
@@ -55,5 +60,6 @@ class SceneCutDetector:
 
     def reset(self):
         """Reset trạng thái cảnh quay."""
-        self._prev_small_gray: Optional[np.ndarray] = None
+        self._prev_small_gray = None
+        self._frames_since_cut = self.cooldown_frames
 

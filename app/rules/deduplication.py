@@ -74,8 +74,16 @@ class ViolationDeduplicator:
         self._prev_ids = set()
 
     def enable_camera_level_cooldown(self) -> None:
-        """Kích hoạt chống trùng theo (camera_id, violation_type) khi video mẫu lặp lại vòng mới."""
-        self.camera_level_cooldown = True
+        """Giữ tương thích ngược (không khóa chéo người khác cùng camera theo D08)."""
+        self.camera_level_cooldown = False
+
+    def on_tracker_reset(self) -> None:
+        """Reset ánh xạ track_id -> canonical_id khi tracker/scene reset, bảo toàn _last_emit và _next_canonical đơn điệu."""
+        self._prev_ids.clear()
+        self._canonical.clear()
+        self._last_bbox.clear()
+        self._last_seen.clear()
+        self._recently_lost.clear()
 
     def _update_links(self, persons, t):
         current_ids = set(persons.keys())
@@ -138,13 +146,10 @@ class ViolationDeduplicator:
             if self._last_emit[key] < cutoff:
                 self._last_emit.pop(key, None)
 
-        for vtype in list(self._last_camera_emit.keys()):
-            if self._last_camera_emit[vtype] < cutoff:
-                self._last_camera_emit.pop(vtype, None)
-
     def filter(self, confirmed_events, detections, t):
         """Lọc các event VI-06 đã xác nhận -> danh sách ViolationEvent được phát.
 
+        Khóa chống trùng chuẩn D08: (camera_id, canonical_person_id, violation_type).
         Nhận detections của frame hiện tại để theo dõi track xuất hiện/mất
         (phục vụ nối ID khi track đổi).
         """
@@ -159,13 +164,8 @@ class ViolationDeduplicator:
             key = (can, c.violation_type)
             last = self._last_emit.get(key)
             if last is not None and t - last < self.cooldown_s:
-                continue  # trùng trong cooldown -> chặn
-            if self.camera_level_cooldown:
-                last_cam = self._last_camera_emit.get(c.violation_type)
-                if last_cam is not None and t - last_cam < self.cooldown_s:
-                    continue  # video mẫu lặp lại vòng mới vẫn trong cooldown -> chặn spam
+                continue  # trùng trong cooldown theo đúng từng người -> chặn
             self._last_emit[key] = t
-            self._last_camera_emit[c.violation_type] = t
             out.append(ViolationEvent(
                 event_id=uuid.uuid4().hex[:12],
                 camera_id=self.camera_id,
