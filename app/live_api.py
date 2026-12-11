@@ -6,13 +6,15 @@ Dùng chung bởi production server (app/server.py) và Test-UI sandbox (test-ui
 from __future__ import annotations
 
 import asyncio
+import json
 from pathlib import Path
 import re
+import threading
 import time
 from typing import Annotated, Any, Callable, List, Optional
 from urllib.parse import urlparse
 
-from fastapi import APIRouter, Depends, HTTPException, Response
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
@@ -42,6 +44,8 @@ from app.video.stream_security import (
 from app.video.video_reader import is_youtube_url
 
 VIDEO_EXT = {".mp4", ".mov", ".avi", ".mkv", ".m4v"}
+UPLOAD_META_FILENAME = ".uploads_meta.json"
+_UPLOAD_META_LOCK = threading.Lock()
 UPLOAD_CHUNK_SIZE_BYTES = 1024 * 1024
 JOB_ID_RE = re.compile(r"^[A-Za-z0-9_-]{3,64}$")
 EVIDENCE_FILE_RE = re.compile(r"^[0-9a-f]{12}(?:_ref)?\.jpg$")
@@ -140,7 +144,11 @@ def resolve_live_source(
         if parsed.scheme.lower() in LIVE_ALLOWED_STREAM_SCHEMES and allowed_rtsp_hosts:
             if host_norm not in allowed_rtsp_hosts:
                 raise HTTPException(400, "Host RTSP không nằm trong danh sách cho phép")
-        if _is_blocked_stream_host(host_norm, allowed_rtsp_hosts=allowed_rtsp_hosts):
+        if _is_blocked_stream_host(
+            host_norm,
+            allowed_rtsp_hosts=allowed_rtsp_hosts,
+            allowed_rtsp_cidrs=list(getattr(config, "LIVE_ALLOWED_RTSP_CIDRS", []) or []),
+        ):
             raise HTTPException(400, "Host nguồn video bị chặn theo chính sách chống SSRF")
         return src
 
@@ -186,6 +194,74 @@ def scan_models_from_disk(models_dir: Path) -> list[dict]:
             })
     available.sort(key=lambda x: (not x["is_default"], x["name"]))
     return available
+
+
+def load_upload_metadata(upload_dir: Path) -> dict[str, dict[str, Any]]:
+    meta_path = upload_dir / UPLOAD_META_FILENAME
+    with _UPLOAD_META_LOCK:
+        if not meta_path.is_file():
+            return {}
+        try:
+            raw = json.loads(meta_path.read_text(encoding="utf-8"))
+            return raw if isinstance(raw, dict) else {}
+        except Exception:
+            return {}
+
+
+def _write_upload_metadata_unlocked(upload_dir: Path, data: dict[str, dict[str, Any]]) -> None:
+    meta_path = upload_dir / UPLOAD_META_FILENAME
+    upload_dir.mkdir(parents=True, exist_ok=True)
+    tmp_path = upload_dir / f"{UPLOAD_META_FILENAME}.tmp"
+    tmp_path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    tmp_path.replace(meta_path)
+
+
+def record_upload_metadata(
+    upload_dir: Path,
+    filename: str,
+    *,
+    user_id: Optional[str],
+    site_id: Optional[str],
+) -> None:
+    with _UPLOAD_META_LOCK:
+        meta_path = upload_dir / UPLOAD_META_FILENAME
+        data: dict[str, dict[str, Any]] = {}
+        if meta_path.is_file():
+            try:
+                loaded = json.loads(meta_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    data = loaded
+            except Exception:
+                data = {}
+        data[filename] = {
+            "user_id": user_id,
+            "site_id": site_id,
+            "uploaded_at": time.time(),
+        }
+        _write_upload_metadata_unlocked(upload_dir, data)
+
+
+def can_access_uploaded_file(
+    filename: str,
+    upload_dir: Path,
+    auth: Optional[AuthContext],
+) -> bool:
+    if auth is None or auth.is_internal or auth.is_admin or auth.site_ids is None:
+        return True
+    if auth.has_any_permission((PERM_PPE_MODEL_MANAGE,)):
+        return True
+    meta_map = load_upload_metadata(upload_dir)
+    entry = meta_map.get(filename)
+    if not isinstance(entry, dict):
+        # Legacy upload chưa có metadata -> chỉ ADMIN/INTERNAL/MODEL_MANAGE được thấy
+        return False
+    owner_uid = entry.get("user_id")
+    owner_sid = entry.get("site_id")
+    if owner_uid and owner_uid == auth.user_id:
+        return True
+    if owner_sid and auth.can_access_site(str(owner_sid)):
+        return True
+    return False
 
 
 def scan_uploaded_videos(upload_dir: Path) -> list[dict]:
@@ -284,6 +360,26 @@ def prune_old_uploads(
                     removed += 1
             except OSError:
                 pass
+    try:
+        with _UPLOAD_META_LOCK:
+            meta_path = upload_dir / UPLOAD_META_FILENAME
+            if meta_path.is_file():
+                raw = json.loads(meta_path.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    existing_names = {
+                        p.name
+                        for p in upload_dir.iterdir()
+                        if p.is_file() and p.suffix.lower() in VIDEO_EXT
+                    }
+                    filtered_meta: dict[str, dict[str, Any]] = {
+                        str(k): v
+                        for k, v in raw.items()
+                        if k in existing_names and isinstance(v, dict)
+                    }
+                    if len(filtered_meta) != len(raw):
+                        _write_upload_metadata_unlocked(upload_dir, filtered_meta)
+    except Exception:
+        pass
     return removed
 
 
@@ -366,17 +462,39 @@ def create_common_live_router(
         return await asyncio.to_thread(scan_models_from_disk, models_dir)
 
     @router.get("/api/live/videos", tags=["Live Stream AI Engine"], summary="Danh sách video trong uploads/ sẵn sàng phát trực tiếp")
-    async def list_live_videos(_auth: Optional[AuthContext] = Depends(video_list_read_dep)):
-        return await asyncio.to_thread(scan_uploaded_videos, upload_dir)
+    async def list_live_videos(auth: Optional[AuthContext] = Depends(video_list_read_dep)):
+        items = await asyncio.to_thread(scan_uploaded_videos, upload_dir)
+        if enforce_auth and auth is not None:
+            return [
+                item
+                for item in items
+                if can_access_uploaded_file(str(item.get("filename") or ""), upload_dir, auth)
+            ]
+        return items
 
     @router.get("/api/live/{camera_id}/stream", tags=["Live Stream AI Engine"], summary="Phát luồng MJPEG trực tiếp")
-    def get_live_stream(camera_id: str, auth: Optional[AuthContext] = Depends(camera_read_dep)):
+    async def get_live_stream(
+        camera_id: str,
+        request: Request,
+        auth: Optional[AuthContext] = Depends(camera_read_dep),
+    ):
         session = live_engine_manager.get_session(camera_id)
         if not session:
             raise HTTPException(404, f"Không tìm thấy phiên phát cho camera {camera_id}")
         _assert_session_access(session, auth, enforce_auth)
+        max_viewers = max(1, int(getattr(config, "LIVE_MAX_VIEWERS_PER_CAMERA", 8)))
+        if not session.acquire_viewer(max_viewers=max_viewers):
+            raise HTTPException(
+                429,
+                f"Camera {camera_id} đã đạt giới hạn {max_viewers} người xem đồng thời",
+            )
+        token_exp = getattr(auth, "token_exp", None) if auth is not None else None
         return StreamingResponse(
-            session.generate_mjpeg(),
+            session.generate_mjpeg_async(
+                request=request,
+                token_exp=token_exp,
+                slot_acquired=True,
+            ),
             media_type="multipart/x-mixed-replace; boundary=frame",
         )
 
@@ -413,6 +531,7 @@ def create_common_live_router(
             "model_path": session.model_path,
             "model_version_id": session.model_version_id,
             "reconnect_count": session.reconnect_count,
+            "active_viewers": getattr(session, "active_viewers", 0),
             "error": session.error_message,
             "metrics": session.metrics,
             "active_config": active_config,

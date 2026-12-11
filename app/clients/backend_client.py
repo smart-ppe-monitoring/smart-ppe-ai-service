@@ -5,6 +5,7 @@ Không gọi Identity Service để kiểm tra quyền (Decentralized Auth).
 
 import logging
 import math
+import re
 from typing import Any, Optional
 import httpx
 from app import config
@@ -383,3 +384,64 @@ def push_ai_performance_telemetry_sync(payload: dict[str, Any]) -> bool:
     except Exception as exc:
         logger.debug("Reporting telemetry push skipped for camera %s (%s)", camera_id, mask_source(str(exc)))
         return False
+
+
+_CAMERA_MEDIA_URI_RE = re.compile(
+    r"^media://(?:camera-videos/)?([0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})/?$",
+    re.IGNORECASE,
+)
+
+
+def parse_camera_media_file_id(raw_url: Optional[str]) -> Optional[str]:
+    """Trích xuất UUID fileId từ URI media://<fileId> hoặc media://camera-videos/<fileId>."""
+    if not isinstance(raw_url, str):
+        return None
+    match = _CAMERA_MEDIA_URI_RE.match(raw_url.strip())
+    return match.group(1) if match else None
+
+
+def resolve_media_video_presign_info_sync(
+    file_id: str,
+    site_id: Optional[str] = None,
+) -> Optional[dict[str, Any]]:
+    """
+    GET {MEDIA_SERVICE_URL}/api/v1/files/internal/camera-videos/{file_id}/presign
+    Trả về payload { fileId, siteId, presignedUrl, expiresIn } cho video camera riêng tư.
+    """
+    cleaned_id = str(file_id or "").strip()
+    if not cleaned_id:
+        return None
+    base_url = getattr(config, "MEDIA_SERVICE_URL", "http://localhost:8890").rstrip("/")
+    url = f"{base_url}/api/v1/files/internal/camera-videos/{cleaned_id}/presign"
+    params = {"siteId": str(site_id)} if site_id else {}
+    try:
+        with httpx.Client(timeout=4.0) as client:
+            resp = client.get(url, params=params, headers=_get_internal_m2m_headers())
+            resp.raise_for_status()
+            payload = resp.json()
+            data = payload.get("data") if isinstance(payload, dict) else None
+            if isinstance(data, dict):
+                presigned = data.get("presignedUrl")
+                if isinstance(presigned, str) and presigned.startswith(("http://", "https://")):
+                    return data
+            return None
+    except Exception as exc:
+        logger.warning(
+            "Failed resolving private camera-video presigned URL (%s): %s",
+            cleaned_id,
+            mask_source(str(exc)),
+        )
+        return None
+
+
+def resolve_media_video_presigned_url_sync(
+    file_id: str,
+    site_id: Optional[str] = None,
+) -> Optional[str]:
+    """Lấy trực tiếp presignedUrl ngắn hạn (900s) cho file video camera riêng tư từ Media Service."""
+    info = resolve_media_video_presign_info_sync(file_id=file_id, site_id=site_id)
+    if isinstance(info, dict):
+        presigned = info.get("presignedUrl")
+        if isinstance(presigned, str):
+            return presigned
+    return None

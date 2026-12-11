@@ -26,7 +26,9 @@ from app.clients.backend_client import (
     fetch_effective_rules_sync,
     fetch_internal_active_model_version_sync,
     fetch_internal_active_streams_sync,
+    parse_camera_media_file_id,
     push_ai_performance_telemetry_sync,
+    resolve_media_video_presigned_url_sync,
 )
 from app.events import flush_offline_buffer
 from app.events.offline_buffer import pending_count
@@ -38,6 +40,7 @@ from app.live_engine import (
     live_engine_manager,
     preload_detector,
 )
+from app.video.stream_security import validate_stream_url_safety
 from app.video.video_reader import mask_source
 
 logger = logging.getLogger("live_sync")
@@ -70,8 +73,35 @@ def _extract_roi_polygons_from_config(cfg: Optional[dict]) -> Optional[List[Any]
     if not isinstance(cfg, dict):
         return None
     polygons: List[Any] = []
-    polygons.extend(_normalize_polygon_list(cfg.get("roiPolygon")))
-    polygons.extend(_normalize_polygon_list(cfg.get("restrictedAreas")))
+    # Ưu tiên roiPolygons (đa vùng ROI kèm tên/liên kết restrictedAreaId), fallback về roiPolygon cũ
+    raw_multi = _normalize_polygon_list(cfg.get("roiPolygons"))
+    if raw_multi:
+        polygons.extend(raw_multi)
+    else:
+        polygons.extend(_normalize_polygon_list(cfg.get("roiPolygon")))
+
+    seen_signatures = {
+        tuple(
+            (round(float(pt["x"]), 4), round(float(pt["y"]), 4))
+            if isinstance(pt, dict)
+            else (round(float(pt[0]), 4), round(float(pt[1]), 4))
+            for pt in poly
+            if isinstance(pt, (dict, list, tuple))
+        )
+        for poly in polygons
+        if isinstance(poly, list)
+    }
+    for area_poly in _normalize_polygon_list(cfg.get("restrictedAreas")):
+        sig = tuple(
+            (round(float(pt["x"]), 4), round(float(pt["y"]), 4))
+            if isinstance(pt, dict)
+            else (round(float(pt[0]), 4), round(float(pt[1]), 4))
+            for pt in area_poly
+            if isinstance(pt, (dict, list, tuple))
+        )
+        if sig and sig not in seen_signatures:
+            seen_signatures.add(sig)
+            polygons.append(area_poly)
     return polygons or None
 
 
@@ -624,10 +654,43 @@ class CameraSyncManager:
                     eff_cooldown = float(config.COOLDOWN_DURATION_S)
 
                 try:
+                    raw_stream_url = str(cam["streamUrl"]).strip()
+                    media_file_id = parse_camera_media_file_id(raw_stream_url)
+                    trusted_media = False
+                    logical_source = raw_stream_url
+                    resolved_stream_url = raw_stream_url
+                    existing_logical = getattr(existing_session, "logical_source", None) if existing_session else None
+                    if media_file_id:
+                        if (
+                            existing_session is not None
+                            and existing_logical == raw_stream_url
+                            and existing_session.status in ("running", "initializing")
+                        ):
+                            resolved_stream_url = existing_session.source
+                            trusted_media = bool(getattr(existing_session, "trusted_internal_media", True))
+                        else:
+                            presigned = resolve_media_video_presigned_url_sync(
+                                media_file_id,
+                                site_id=cam.get("siteId"),
+                            )
+                            if not presigned:
+                                raise ValueError(f"Không thể lấy presigned URL cho media://{media_file_id}")
+                            resolved_stream_url = presigned
+                            trusted_media = True
+                    else:
+                        if str(raw_stream_url).lower().startswith(("rtsp://", "rtsps://", "http://", "https://")):
+                            validate_stream_url_safety(
+                                raw_stream_url,
+                                allowed_rtsp_hosts=set(getattr(config, "LIVE_ALLOWED_RTSP_HOSTS", set()) or set()),
+                                allowed_rtsp_cidrs=list(getattr(config, "LIVE_ALLOWED_RTSP_CIDRS", []) or []),
+                            )
+
                     self.manager.start_session(
                         camera_id=code,
                         camera_uuid=cam.get("id"),
-                        source=cam["streamUrl"],
+                        source=resolved_stream_url,
+                        logical_source=logical_source,
+                        trusted_internal_media=trusted_media,
                         site_id=cam.get("siteId"),
                         model_path=self.active_model_path,
                         model_version_id=self.loaded_model_version_id,

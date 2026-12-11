@@ -18,8 +18,9 @@ import threading
 from typing import Annotated, Optional
 import uuid
 
-from fastapi import Body, Depends, FastAPI, File, HTTPException, UploadFile
+from fastapi import Body, Depends, FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
 from app import config
@@ -31,12 +32,17 @@ from app.auth import (
     PERM_PPE_MODEL_MANAGE,
     PERM_SYSTEM_CONFIG_MANAGE,
     PERM_SYSTEM_CONFIG_READ,
+    _constant_time_token_equal,
+    _extract_internal_token,
     require_admin_or_permission,
     require_any_permission,
 )
 from app.clients.backend_client import (
     fetch_effective_rules_sync,
     lookup_internal_camera_sync,
+    parse_camera_media_file_id,
+    resolve_media_video_presign_info_sync,
+    resolve_media_video_presigned_url_sync,
 )
 from app.events import flush_producer
 from app.live_api import (
@@ -48,12 +54,15 @@ from app.live_api import (
     UPLOAD_CHUNK_SIZE_BYTES,
     VIDEO_EXT,
     can_access_live_session,
+    can_access_uploaded_file,
     create_common_live_router,
     is_valid_video_magic,
     prune_old_uploads,
+    record_upload_metadata,
     resolve_live_source,
     resolve_model_path,
 )
+from app.video.stream_security import validate_stream_url_safety
 from app.live_engine import (
     LiveSessionLimitError,
     live_engine_manager,
@@ -171,6 +180,29 @@ app.add_middleware(
 )
 
 
+@app.middleware("http")
+async def verify_gateway_secret_middleware(request: Request, call_next):
+    if request.url.path == "/health" or _extract_internal_token(request) is not None:
+        return await call_next(request)
+
+    expected_secret = (getattr(config, "GATEWAY_INTERNAL_SECRET", "") or "").strip()
+    if expected_secret:
+        provided = (request.headers.get("x-gateway-secret") or "").strip()
+        if not provided or not _constant_time_token_equal(provided, expected_secret):
+            return JSONResponse(
+                status_code=403,
+                content={"detail": "Truy cập trực tiếp không qua API Gateway bị từ chối"},
+            )
+    else:
+        env_name = os.getenv("NODE_ENV", os.getenv("APP_ENV", "")).strip().lower()
+        if env_name == "production" and not os.getenv("PYTEST_CURRENT_TEST"):
+            return JSONResponse(
+                status_code=503,
+                content={"detail": "Cấu hình bảo mật API Gateway chưa sẵn sàng"},
+            )
+    return await call_next(request)
+
+
 @app.get("/health", tags=["Health"], summary="Healthcheck của AI Production Server")
 def health_check():
     sessions = live_engine_manager.list_sessions()
@@ -192,21 +224,36 @@ def health_check():
     }
 
 
+def _sanitize_sync_status_for_auth(status: dict, auth: AuthContext) -> dict:
+    if auth.is_internal or auth.is_admin:
+        return status
+    sanitized = dict(status)
+    for hidden_key in (
+        "active_model_path",
+        "active_model_expected_path",
+        "skipped_over_limit",
+        "last_sync_error",
+    ):
+        sanitized.pop(hidden_key, None)
+    return sanitized
+
+
 @app.get("/api/live/config", tags=["Live Stream AI Engine"], summary="Xem cấu hình giới hạn phiên động hiện tại")
 def get_live_runtime_config(
-    _auth: AuthContext = Depends(
+    auth: AuthContext = Depends(
         require_any_permission(PERM_PPE_CAMERA_READ, PERM_SYSTEM_CONFIG_READ)
     ),
 ):
-    sessions = live_engine_manager.list_sessions()
+    sessions = _list_accessible_sessions(auth)
     active = sum(1 for s in sessions if s.get("status") not in ("stopped", "error"))
+    sync_status = _sanitize_sync_status_for_auth(camera_sync_manager.get_status(), auth)
     return {
         "max_sessions": live_engine_manager.get_max_sessions(),
         "active_sessions": active,
         "dispatch_enabled": LIVE_DISPATCH_ENABLED,
         "auto_sync_enabled": config.AI_AUTO_SYNC_ENABLED,
         "sync_interval_s": config.AI_CAMERA_SYNC_INTERVAL_S,
-        "sync": camera_sync_manager.get_status(),
+        "sync": sync_status,
     }
 
 
@@ -279,7 +326,7 @@ async def trigger_live_sync(
         sessions = _list_accessible_sessions(auth)
     return {
         "status": "synced",
-        **status,
+        **_sanitize_sync_status_for_auth(status, auth),
         "model_sync": model_sync,
         "sessions": sessions,
     }
@@ -288,7 +335,7 @@ async def trigger_live_sync(
 @app.post("/api/upload", tags=["Live Stream AI Engine"], summary="Tải lên video test (.mp4/.mov/.avi/.mkv) để chạy AI Live")
 async def upload_live_video(
     file: UploadFile = File(...),
-    _auth: AuthContext = Depends(
+    auth: AuthContext = Depends(
         require_any_permission(PERM_PPE_CAMERA_MANAGE, PERM_PPE_MODEL_MANAGE)
     ),
 ):
@@ -331,6 +378,17 @@ async def upload_live_video(
             dest.unlink(missing_ok=True)
         raise
 
+    owner_site_id = next(iter(sorted(auth.site_ids))) if auth.site_ids else None
+    try:
+        record_upload_metadata(
+            upload_root,
+            dest.name,
+            user_id=auth.user_id,
+            site_id=owner_site_id,
+        )
+    except Exception as exc:
+        logger.debug("Upload metadata recording skipped: %s", exc)
+
     try:
         active_sources = {
             str(s.source)
@@ -370,6 +428,8 @@ async def start_production_live(
     resolved_cam_code: str = req.camera_id
     resolved_roi = req.roi_polygons
     source_val: object = None
+    logical_source_val: Optional[str] = None
+    trusted_media_flag = False
     managed_flag = False
     dispatch_flag = False
     eff_confirm_s = req.confirmation_duration_s
@@ -397,7 +457,33 @@ async def start_production_live(
                 403,
                 "Bạn không có quyền khởi chạy camera thuộc công trường này",
             )
-        source_val = cam["streamUrl"]
+        raw_cam_source = str(cam["streamUrl"]).strip()
+        logical_source_val = raw_cam_source
+        media_file_id = parse_camera_media_file_id(raw_cam_source)
+        if media_file_id:
+            presigned = await asyncio.to_thread(
+                resolve_media_video_presigned_url_sync,
+                media_file_id,
+                resolved_site_id,
+            )
+            if not presigned:
+                raise HTTPException(
+                    502,
+                    "Không thể lấy presigned URL cho video riêng tư của camera",
+                )
+            source_val = presigned
+            trusted_media_flag = True
+        else:
+            if raw_cam_source.lower().startswith(("rtsp://", "rtsps://", "http://", "https://")):
+                try:
+                    validate_stream_url_safety(
+                        raw_cam_source,
+                        allowed_rtsp_hosts=LIVE_ALLOWED_RTSP_HOSTS,
+                        allowed_rtsp_cidrs=list(getattr(config, "LIVE_ALLOWED_RTSP_CIDRS", []) or []),
+                    )
+                except ValueError as exc:
+                    raise HTTPException(400, str(exc)) from exc
+            source_val = raw_cam_source
         resolved_cam_code = str(cam.get("code") or req.camera_id)
         resolved_cam_uuid = str(cam.get("id") or req.camera_uuid or "") or None
         if resolved_roi is None:
@@ -419,20 +505,65 @@ async def start_production_live(
             eff_no_vest = bool(rules.enable_no_vest)
             eff_restricted = bool(rules.enable_restricted_area)
     else:
+        if (
+            not auth.is_internal
+            and not auth.is_admin
+            and auth.site_ids is not None
+            and len(auth.site_ids) == 0
+            and not auth.has_any_permission((PERM_PPE_MODEL_MANAGE,))
+        ):
+            raise HTTPException(
+                403,
+                "Tài khoản chưa được gán công trường để khởi chạy nguồn video độc lập",
+            )
         existing_sess = live_engine_manager.get_session(req.camera_id)
         if existing_sess is not None and not can_access_live_session(existing_sess, auth):
             raise HTTPException(
                 403,
                 "Bạn không có quyền ghi đè phiên camera thuộc công trường khác",
             )
-        source_val = resolve_live_source(
-            req.source or "",
-            upload_dir=UPLOAD_DIR,
-            allowed_rtsp_hosts=LIVE_ALLOWED_RTSP_HOSTS,
-            allow_http_streams=config.LIVE_ALLOW_HTTP_STREAMS,
-        )
-        if auth.site_ids:
-            resolved_site_id = next(iter(sorted(auth.site_ids)))
+        media_file_id = parse_camera_media_file_id(req.source)
+        if media_file_id:
+            info = await asyncio.to_thread(
+                resolve_media_video_presign_info_sync,
+                media_file_id,
+                None,
+            )
+            if not info or not info.get("presignedUrl"):
+                raise HTTPException(
+                    404,
+                    "Không tìm thấy video camera riêng tư hoặc không thể tạo presigned URL",
+                )
+            file_site_id = str(info.get("siteId") or "") or None
+            if not auth.can_access_site(file_site_id):
+                raise HTTPException(
+                    403,
+                    "Bạn không có quyền khởi chạy video thuộc công trường khác",
+                )
+            source_val = info["presignedUrl"]
+            logical_source_val = str(req.source or "").strip()
+            trusted_media_flag = True
+            resolved_site_id = file_site_id
+        else:
+            source_val = resolve_live_source(
+                req.source or "",
+                upload_dir=UPLOAD_DIR,
+                allowed_rtsp_hosts=LIVE_ALLOWED_RTSP_HOSTS,
+                allow_http_streams=config.LIVE_ALLOW_HTTP_STREAMS,
+            )
+            if isinstance(source_val, str):
+                try:
+                    resolved_src_path = Path(source_val).resolve()
+                    if resolved_src_path.is_relative_to(UPLOAD_DIR.resolve()):
+                        if not can_access_uploaded_file(resolved_src_path.name, UPLOAD_DIR, auth):
+                            raise HTTPException(
+                                403,
+                                "Bạn không có quyền sử dụng video đã tải lên của công trường khác",
+                            )
+                except OSError:
+                    pass
+            if auth.site_ids:
+                resolved_site_id = next(iter(sorted(auth.site_ids)))
 
     model_path = resolve_model_path(req.model, MODELS_DIR) or camera_sync_manager.active_model_path
     active_mv_id = camera_sync_manager.loaded_model_version_id if not req.model else None
@@ -443,6 +574,8 @@ async def start_production_live(
             camera_id=resolved_cam_code,
             camera_uuid=resolved_cam_uuid,
             source=source_val,
+            logical_source=logical_source_val,
+            trusted_internal_media=trusted_media_flag,
             site_id=resolved_site_id,
             model_path=model_path,
             model_version_id=active_mv_id,
@@ -461,6 +594,8 @@ async def start_production_live(
             auto_reconnect=req.auto_reconnect,
             loop_on_eof=req.loop_on_eof,
             managed=managed_flag,
+            owner_user_id=auth.user_id,
+            owner_site_id=resolved_site_id,
         )
         if not managed_flag and req.camera_uuid:
             session._sync_camera_uuid = str(req.camera_uuid)

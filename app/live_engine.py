@@ -285,9 +285,15 @@ class LiveStreamSession:
         auto_reconnect: bool = False,
         loop_on_eof: bool = False,
         managed: bool = False,
+        logical_source: Optional[str] = None,
+        trusted_internal_media: bool = False,
+        owner_user_id: Optional[str] = None,
+        owner_site_id: Optional[str] = None,
     ):
         self.camera_id = _validate_safe_id(camera_id, "camera_id")
         self.source = source
+        self.logical_source: Optional[str] = logical_source or (source if isinstance(source, str) else None)
+        self.trusted_internal_media: bool = bool(trusted_internal_media)
         # site_id mặc định lấy từ cấu hình service (không tin dữ liệu client)
         self.site_id = _validate_safe_id(site_id if site_id is not None else config.SITE_CODE, "site_id")
         self.camera_uuid = _validate_safe_id(camera_uuid, "camera_uuid") if camera_uuid else None
@@ -326,8 +332,8 @@ class LiveStreamSession:
         self.auto_reconnect = bool(auto_reconnect)
         self.loop_on_eof = bool(loop_on_eof)
         self.managed = bool(managed)
-        self.owner_user_id: Optional[str] = None
-        self.owner_site_id: Optional[str] = None
+        self.owner_user_id: Optional[str] = owner_user_id
+        self.owner_site_id: Optional[str] = owner_site_id
         self._sync_camera_uuid: Optional[str] = None
         self.reconnect_count = 0
         self.last_frame_at: Optional[float] = None
@@ -336,6 +342,10 @@ class LiveStreamSession:
         self.status = "initializing"  # initializing, running, paused, stopped, error
         self.error_message: Optional[str] = None
         self._stop_requested = threading.Event()
+        self._closed = threading.Event()
+        self._ended_at: Optional[float] = None
+        self._viewer_lock = threading.Lock()
+        self._active_viewers: int = 0
         self._thread: Optional[threading.Thread] = None
         self._ai_thread: Optional[threading.Thread] = None
         self._lock = threading.Lock()
@@ -468,8 +478,33 @@ class LiveStreamSession:
                 "enable_scene_cut": self.enable_scene_cut,
             }
 
+    def acquire_viewer(self, max_viewers: Optional[int] = None) -> bool:
+        limit = (
+            max(1, int(max_viewers))
+            if max_viewers is not None
+            else max(1, int(getattr(config, "LIVE_MAX_VIEWERS_PER_CAMERA", 8)))
+        )
+        with self._viewer_lock:
+            if self._stop_requested.is_set() or self._closed.is_set():
+                return False
+            if self._active_viewers >= limit:
+                return False
+            self._active_viewers += 1
+            return True
+
+    def release_viewer(self) -> None:
+        with self._viewer_lock:
+            self._active_viewers = max(0, self._active_viewers - 1)
+
+    @property
+    def active_viewers(self) -> int:
+        with self._viewer_lock:
+            return self._active_viewers
+
     def start(self):
         """Khởi động tiến trình đọc video và suy luận AI trong background thread."""
+        if self._closed.is_set():
+            return
         if self._thread and self._thread.is_alive():
             return
         self._stop_requested.clear()
@@ -512,6 +547,7 @@ class LiveStreamSession:
     def stop(self):
         """Dừng phiên và giải phóng toàn bộ tài nguyên."""
         self._stop_requested.set()
+        self._closed.set()
         with self._ai_lock:
             self._ai_done = True
             self._ai_cond.notify_all()
@@ -523,6 +559,8 @@ class LiveStreamSession:
             self._ai_thread.join(timeout=2.0)
         self._shutdown_evidence_executor()
         self.status = "stopped"
+        if self._ended_at is None:
+            self._ended_at = time.time()
         logger.info("[%s] LiveStreamSession stopped cleanly", self.camera_id)
 
     def _stabilize_person_tracks(self, detections: list, t_s: float) -> None:
@@ -1090,7 +1128,16 @@ class LiveStreamSession:
                     logger.error("[%s] Error in AI worker step: %s", self.camera_id, mask_source(str(e)))
 
     def _encode_and_publish_frame(self, raw_frame: np.ndarray, fps_window: List[float]) -> None:
-        """Vẽ overlay (bbox mới nhất + ROI + HUD), nén JPEG và phát tới mọi client MJPEG."""
+        """Vẽ overlay (bbox mới nhất + ROI + HUD), nén JPEG và phát tới mọi client MJPEG (bỏ qua encode khi không có viewer)."""
+        if self.active_viewers <= 0:
+            with self._lock:
+                t_curr = time.time()
+                fps_window.append(t_curr)
+                while fps_window and t_curr - fps_window[0] > 1.0:
+                    fps_window.pop(0)
+                self.metrics["fps"] = round(float(len(fps_window)), 1)
+            return
+
         with self._lock:
             detections = self._last_detections
             person_states = self._last_person_states
@@ -1175,9 +1222,12 @@ class LiveStreamSession:
         last_t_frame_s = 0.0
 
         try:
-            while not self._stop_requested.is_set():
+            while not self._stop_requested.is_set() and not self._closed.is_set():
                 try:
-                    reader = VideoReader(self.source)
+                    if self.trusted_internal_media:
+                        reader = VideoReader(self.source, trusted_internal_media=True)
+                    else:
+                        reader = VideoReader(self.source)
                 except VideoSourceError as e:
                     masked_err = mask_source(str(e))
                     self.error_message = masked_err
@@ -1385,34 +1435,93 @@ class LiveStreamSession:
             self._shutdown_evidence_executor()
             if not fatal_error:
                 self.status = "stopped"
+            self._closed.set()
+            if self._ended_at is None:
+                self._ended_at = time.time()
             with self._lock:
                 self._frame_condition.notify_all()
             logger.info("[%s] Live loop finished", self.camera_id)
 
     def generate_mjpeg(self):
         """Generator trả về chuỗi multipart/x-mixed-replace cho StreamingResponse."""
+        acquired = self.acquire_viewer(max_viewers=None)
+        if not acquired:
+            return
         last_yielded_seq = -1
-        while not self._stop_requested.is_set():
-            with self._lock:
-                # Đợi frame mới sẵn sàng (bao gồm cả lúc reconnecting 24/7)
-                while (
-                    not self._stop_requested.is_set()
-                    and self.status in ("initializing", "running", "reconnecting")
-                    and (self.latest_jpeg_bytes is None or self._jpeg_seq == last_yielded_seq)
-                ):
-                    self._frame_condition.wait(timeout=0.2)
+        try:
+            while not self._stop_requested.is_set() and not self._closed.is_set():
+                with self._lock:
+                    # Đợi frame mới sẵn sàng (bao gồm cả lúc reconnecting 24/7)
+                    while (
+                        not self._stop_requested.is_set()
+                        and not self._closed.is_set()
+                        and self.status in ("initializing", "running", "reconnecting")
+                        and (self.latest_jpeg_bytes is None or self._jpeg_seq == last_yielded_seq)
+                    ):
+                        self._frame_condition.wait(timeout=0.2)
 
-                if self._stop_requested.is_set() or self.status in ("stopped", "error"):
+                    if self._stop_requested.is_set() or self._closed.is_set() or self.status in ("stopped", "error"):
+                        break
+
+                    jpeg_data = self.latest_jpeg_bytes
+                    last_yielded_seq = self._jpeg_seq
+
+                if jpeg_data:
+                    yield (
+                        b"--frame\r\n"
+                        b"Content-Type: image/jpeg\r\n\r\n" + jpeg_data + b"\r\n"
+                    )
+        finally:
+            self.release_viewer()
+
+    async def generate_mjpeg_async(
+        self,
+        request: Any = None,
+        *,
+        token_exp: Optional[float] = None,
+        slot_acquired: bool = False,
+    ):
+        """Async MJPEG generator tự phát hiện client ngắt kết nối và hết hạn JWT để nhả slot."""
+        owns_slot = slot_acquired or self.acquire_viewer(max_viewers=None)
+        if not owns_slot:
+            return
+        last_yielded_seq = -1
+        try:
+            while not self._stop_requested.is_set() and not self._closed.is_set():
+                if token_exp is not None and time.time() >= float(token_exp):
                     break
+                if request is not None:
+                    try:
+                        if await request.is_disconnected():
+                            break
+                    except Exception:
+                        break
 
-                jpeg_data = self.latest_jpeg_bytes
-                last_yielded_seq = self._jpeg_seq
+                jpeg_data = None
+                should_stop = False
+                with self._lock:
+                    if (
+                        self._stop_requested.is_set()
+                        or self._closed.is_set()
+                        or self.status in ("stopped", "error")
+                    ):
+                        should_stop = True
+                    elif self.latest_jpeg_bytes is not None and self._jpeg_seq != last_yielded_seq:
+                        jpeg_data = self.latest_jpeg_bytes
+                        last_yielded_seq = self._jpeg_seq
 
-            if jpeg_data:
-                yield (
-                    b"--frame\r\n"
-                    b"Content-Type: image/jpeg\r\n\r\n" + jpeg_data + b"\r\n"
-                )
+                if should_stop:
+                    break
+                if jpeg_data:
+                    yield (
+                        b"--frame\r\n"
+                        b"Content-Type: image/jpeg\r\n\r\n" + jpeg_data + b"\r\n"
+                    )
+                    await asyncio.sleep(0.01)
+                else:
+                    await asyncio.sleep(0.04)
+        finally:
+            self.release_viewer()
 
 
 _EVIDENCE_OWNERS_LOCK = threading.Lock()
@@ -1501,6 +1610,29 @@ class LiveEngineManager:
         with self._lock:
             return list(self._sessions.values())
 
+    def prune_stale_sessions(self, ttl_s: Optional[float] = None) -> int:
+        ttl = (
+            max(0.0, float(ttl_s))
+            if ttl_s is not None
+            else max(10.0, float(getattr(config, "LIVE_STALE_SESSION_TTL_S", 300.0)))
+        )
+        now = time.time()
+        removed = 0
+        with self._lock:
+            stale_ids = []
+            for cid, s in self._sessions.items():
+                ended_at = getattr(s, "_ended_at", None)
+                if (
+                    s.status in ("stopped", "error")
+                    and isinstance(ended_at, (int, float))
+                    and (now - float(ended_at)) >= ttl
+                ):
+                    stale_ids.append(cid)
+            for cid in stale_ids:
+                self._sessions.pop(cid, None)
+                removed += 1
+        return removed
+
     def start_session(
         self,
         camera_id: str,
@@ -1524,8 +1656,15 @@ class LiveEngineManager:
         auto_reconnect: bool = False,
         loop_on_eof: bool = False,
         managed: bool = False,
+        logical_source: Optional[str] = None,
+        trusted_internal_media: bool = False,
+        owner_user_id: Optional[str] = None,
+        owner_site_id: Optional[str] = None,
     ) -> LiveStreamSession:
         camera_id = _validate_safe_id(camera_id, "camera_id")
+        self.prune_stale_sessions()
+        session_to_stop: Optional[LiveStreamSession] = None
+
         with self._lock:
             existing = self._sessions.get(camera_id)
             if existing and existing.status in ("running", "initializing", "reconnecting"):
@@ -1533,8 +1672,12 @@ class LiveEngineManager:
                     model_path
                     and _normalize_model_path(model_path) != _normalize_model_path(existing.model_path)
                 )
+                same_source = existing.source == source or (
+                    bool(logical_source)
+                    and getattr(existing, "logical_source", None) == logical_source
+                )
                 # Cập nhật cấu hình nếu cùng source, site/camera và model không đổi
-                if not model_changed and existing.source == source and (site_id is None or existing.site_id == site_id):
+                if not model_changed and same_source and (site_id is None or existing.site_id == site_id):
                     existing.update_config(
                         target_fps=target_fps,
                         ai_fps=ai_fps,
@@ -1556,11 +1699,65 @@ class LiveEngineManager:
                     if model_version_id and UUID_RE.match(str(model_version_id)):
                         existing.model_version_id = str(model_version_id)
                     existing.managed = bool(managed)
+                    if owner_user_id is not None:
+                        existing.owner_user_id = owner_user_id
+                    if owner_site_id is not None:
+                        existing.owner_site_id = owner_site_id
                     return existing
-                # Đổi source hoặc model weights mới -> dừng session cũ để nạp lại detector
-                existing.stop()
+                # Giới hạn số phiên đang hoạt động (không tính phiên của chính camera này)
+                active = sum(
+                    1 for cid, s in self._sessions.items()
+                    if cid != camera_id and s.status not in ("stopped", "error")
+                )
+                if active >= self.max_sessions:
+                    raise LiveSessionLimitError(
+                        f"Đã đạt giới hạn {self.max_sessions} phiên live đồng thời"
+                    )
+                # Đổi source hoặc model weights mới -> tách khỏi map để dừng ngoài self._lock
+                session_to_stop = self._sessions.pop(camera_id, None)
+            else:
+                active = sum(
+                    1 for cid, s in self._sessions.items()
+                    if cid != camera_id and s.status not in ("stopped", "error")
+                )
+                if active >= self.max_sessions:
+                    raise LiveSessionLimitError(
+                        f"Đã đạt giới hạn {self.max_sessions} phiên live đồng thời"
+                    )
 
-            # Giới hạn số phiên đang hoạt động (không tính phiên của chính camera này)
+        if session_to_stop is not None:
+            session_to_stop.stop()
+
+        session = LiveStreamSession(
+            camera_id=camera_id,
+            source=source,
+            site_id=site_id,
+            camera_uuid=camera_uuid,
+            model_path=model_path,
+            model_version_id=model_version_id,
+            target_fps=target_fps,
+            ai_fps=ai_fps,
+            roi_polygons=roi_polygons,
+            confirmation_duration_s=confirmation_duration_s,
+            confirmation_duration_vest_s=confirmation_duration_vest_s,
+            cooldown_s=cooldown_s if cooldown_s is not None else config.COOLDOWN_DURATION_S,
+            confidence_threshold=confidence_threshold,
+            enable_no_helmet=enable_no_helmet,
+            enable_no_vest=enable_no_vest,
+            enable_restricted_area=enable_restricted_area,
+            enable_scene_cut=enable_scene_cut,
+            dispatch_enabled=dispatch_enabled,
+            auto_reconnect=auto_reconnect,
+            loop_on_eof=loop_on_eof,
+            managed=managed,
+            logical_source=logical_source,
+            trusted_internal_media=trusted_internal_media,
+            owner_user_id=owner_user_id,
+            owner_site_id=owner_site_id,
+        )
+
+        concurrent_old: Optional[LiveStreamSession] = None
+        with self._lock:
             active = sum(
                 1 for cid, s in self._sessions.items()
                 if cid != camera_id and s.status not in ("stopped", "error")
@@ -1569,31 +1766,11 @@ class LiveEngineManager:
                 raise LiveSessionLimitError(
                     f"Đã đạt giới hạn {self.max_sessions} phiên live đồng thời"
                 )
-
-            session = LiveStreamSession(
-                camera_id=camera_id,
-                source=source,
-                site_id=site_id,
-                camera_uuid=camera_uuid,
-                model_path=model_path,
-                model_version_id=model_version_id,
-                target_fps=target_fps,
-                ai_fps=ai_fps,
-                roi_polygons=roi_polygons,
-                confirmation_duration_s=confirmation_duration_s,
-                confirmation_duration_vest_s=confirmation_duration_vest_s,
-                cooldown_s=cooldown_s if cooldown_s is not None else config.COOLDOWN_DURATION_S,
-                confidence_threshold=confidence_threshold,
-                enable_no_helmet=enable_no_helmet,
-                enable_no_vest=enable_no_vest,
-                enable_restricted_area=enable_restricted_area,
-                enable_scene_cut=enable_scene_cut,
-                dispatch_enabled=dispatch_enabled,
-                auto_reconnect=auto_reconnect,
-                loop_on_eof=loop_on_eof,
-                managed=managed,
-            )
+            concurrent_old = self._sessions.pop(camera_id, None)
             self._sessions[camera_id] = session
+
+        if concurrent_old is not None:
+            concurrent_old.stop()
 
         session.start()
         return session
@@ -1608,6 +1785,7 @@ class LiveEngineManager:
         return False
 
     def list_sessions(self) -> List[Dict[str, Any]]:
+        self.prune_stale_sessions()
         with self._lock:
             return [
                 {
@@ -1622,6 +1800,7 @@ class LiveEngineManager:
                     "dispatch_enabled": s.dispatch_enabled,
                     "target_fps": s.target_fps,
                     "ai_fps": s.ai_fps,
+                    "active_viewers": s.active_viewers,
                     "source": mask_source(s.source),
                     "metrics": s.metrics,
                     "error": s.error_message,

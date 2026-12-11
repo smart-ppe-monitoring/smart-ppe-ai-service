@@ -123,6 +123,7 @@ class AuthContext:
     site_ids: Optional[Set[str]] = None  # None = không giới hạn (ADMIN / SYSTEM_INTERNAL)
     is_internal: bool = False
     is_admin: bool = False
+    token_exp: Optional[float] = None
 
     def has_any_permission(self, required: Iterable[str]) -> bool:
         if self.is_internal or self.is_admin:
@@ -439,6 +440,8 @@ def authenticate_request(request: Request, allow_internal: bool = True) -> AuthC
 
     perms, is_admin = _resolve_permissions(payload)
     site_ids = _resolve_site_ids(payload, is_admin=is_admin)
+    raw_exp = payload.get("exp")
+    token_exp = float(raw_exp) if isinstance(raw_exp, (int, float)) and not isinstance(raw_exp, bool) else None
 
     return AuthContext(
         user_id=user_id,
@@ -447,6 +450,7 @@ def authenticate_request(request: Request, allow_internal: bool = True) -> AuthC
         site_ids=site_ids,
         is_internal=False,
         is_admin=is_admin,
+        token_exp=token_exp,
     )
 
 

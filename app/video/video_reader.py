@@ -8,7 +8,10 @@ from urllib.parse import urlparse
 import cv2
 
 from app import config
-from app.video.stream_security import resolve_safe_http_stream_redirects
+from app.video.stream_security import (
+    resolve_safe_http_stream_redirects,
+    validate_stream_url_safety,
+)
 
 
 def _ensure_ssl_cert_file() -> Optional[str]:
@@ -100,7 +103,13 @@ def mask_source(source) -> str:
 class VideoReader:
     """Iterator đọc frame tuần tự từ một nguồn video."""
 
-    def __init__(self, source, empty_frame_tolerance=None, resolve_youtube=True):
+    def __init__(
+        self,
+        source,
+        empty_frame_tolerance=None,
+        resolve_youtube=True,
+        trusted_internal_media: bool = False,
+    ):
         resolved = config.resolve_source(source)
         self.source = resolved if resolved is not None else config.DEFAULT_SOURCE
         if not self.source and self.source != 0:
@@ -118,6 +127,7 @@ class VideoReader:
             else config.EMPTY_FRAME_TOLERANCE
         )
         self._cap = None
+        self.trusted_internal_media = bool(trusted_internal_media)
         src_str = str(self.source).strip().lower()
         stream_protocols = ("rtsp://", "rtsps://", "http://", "https://", "rtmp://", "rtmps://", "rtsp:")
         self._is_stream = (
@@ -136,20 +146,46 @@ class VideoReader:
         if self._opened:
             return self
         _ensure_ssl_cert_file()
-        if (
-            isinstance(self.source, str)
-            and self.source.strip().lower().startswith(("http://", "https://"))
-            and not is_youtube_url(str(self.original_source))
-        ):
-            try:
-                self.source = resolve_safe_http_stream_redirects(
-                    self.source.strip(),
-                    allowed_rtsp_hosts=set(config.LIVE_ALLOWED_RTSP_HOSTS),
+        allowed_hosts = set(getattr(config, "LIVE_ALLOWED_RTSP_HOSTS", set()) or set())
+        allowed_cidrs = list(getattr(config, "LIVE_ALLOWED_RTSP_CIDRS", []) or [])
+        if isinstance(self.source, str):
+            src_stripped = self.source.strip()
+            src_lower = src_stripped.lower()
+            if src_lower.startswith(("rtsp://", "rtsps://")):
+                try:
+                    validate_stream_url_safety(
+                        src_stripped,
+                        allowed_rtsp_hosts=allowed_hosts,
+                        allowed_rtsp_cidrs=allowed_cidrs,
+                        trusted_internal_media=self.trusted_internal_media,
+                    )
+                except ValueError as exc:
+                    raise VideoSourceError(str(exc)) from exc
+                os.environ.setdefault(
+                    "OPENCV_FFMPEG_CAPTURE_OPTIONS",
+                    "rtsp_transport;tcp|stimeout;5000000",
                 )
-            except ValueError as exc:
-                raise VideoSourceError(str(exc)) from exc
+            elif src_lower.startswith(("http://", "https://")) and not is_youtube_url(
+                str(self.original_source)
+            ):
+                try:
+                    self.source = resolve_safe_http_stream_redirects(
+                        src_stripped,
+                        allowed_rtsp_hosts=allowed_hosts,
+                        allowed_rtsp_cidrs=allowed_cidrs,
+                        trusted_internal_media=self.trusted_internal_media,
+                    )
+                except ValueError as exc:
+                    raise VideoSourceError(str(exc)) from exc
         if self._is_stream and not isinstance(self.source, int):
             self._cap = cv2.VideoCapture(str(self.source), cv2.CAP_FFMPEG)
+            for prop_name in ("CAP_PROP_OPEN_TIMEOUT_MSEC", "CAP_PROP_READ_TIMEOUT_MSEC"):
+                prop_id = getattr(cv2, prop_name, None)
+                if prop_id is not None:
+                    try:
+                        self._cap.set(prop_id, 5000)
+                    except Exception:
+                        pass
         else:
             self._cap = cv2.VideoCapture(self.source)
         if not self._cap.isOpened():

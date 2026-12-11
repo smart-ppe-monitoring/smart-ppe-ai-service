@@ -27,6 +27,12 @@ CAMERA_SERVICE_URL: str = os.getenv("CAMERA_SERVICE_URL", "http://localhost:8892
 SITE_SERVICE_URL: str = os.getenv("SITE_SERVICE_URL", "http://localhost:8891")
 REPORTING_SERVICE_URL: str = os.getenv("REPORTING_SERVICE_URL", "http://localhost:8894")
 IDENTITY_SERVICE_URL: str = os.getenv("IDENTITY_SERVICE_URL", "http://localhost:9999")
+_DEFAULT_MEDIA_URL: str = (
+    "http://media-service:8890"
+    if os.path.exists("/.dockerenv")
+    else "http://localhost:8890"
+)
+MEDIA_SERVICE_URL: str = os.getenv("MEDIA_SERVICE_URL", _DEFAULT_MEDIA_URL)
 GATEWAY_INTERNAL_SECRET: str = os.getenv("GATEWAY_INTERNAL_SECRET", "")
 INTERNAL_SERVICE_TOKEN: str = os.getenv("INTERNAL_SERVICE_TOKEN", os.getenv("AI_SERVICE_TOKEN", ""))
 
@@ -146,6 +152,11 @@ LIVE_UPLOAD_MAX_AGE_HOURS: float = max(0.0, float(os.getenv("LIVE_UPLOAD_MAX_AGE
 LIVE_ALLOWED_RTSP_HOSTS: set[str] = {
     h.strip().lower() for h in os.getenv("LIVE_ALLOWED_RTSP_HOSTS", "").split(",") if h.strip()
 }
+LIVE_ALLOWED_RTSP_CIDRS: list[str] = [
+    c.strip() for c in os.getenv("LIVE_ALLOWED_RTSP_CIDRS", "").split(",") if c.strip()
+]
+LIVE_MAX_VIEWERS_PER_CAMERA: int = max(1, int(os.getenv("LIVE_MAX_VIEWERS_PER_CAMERA", "8")))
+LIVE_STALE_SESSION_TTL_S: float = max(10.0, float(os.getenv("LIVE_STALE_SESSION_TTL_S", "300")))
 LIVE_MAX_LOCAL_EVIDENCES: int = max(50, int(os.getenv("LIVE_MAX_LOCAL_EVIDENCES", "500")))
 AI_ALLOWED_HOSTS: list[str] = [
     h.strip()
