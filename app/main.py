@@ -251,6 +251,14 @@ def run_pipeline(
     cooldown_duration = rules.cooldown_s if rules else config.COOLDOWN_DURATION_S
     conf_threshold = rules.confidence if rules else config.CONFIDENCE_THRESHOLD
 
+    effective_roi = roi_polygons
+    if effective_roi is None and rules is not None:
+        from app.live_sync import _extract_roi_polygons_from_config
+        effective_roi = _extract_roi_polygons_from_config(
+            None,
+            extra_restricted_areas=getattr(rules, "restricted_areas", None),
+        )
+
     logger.info("Initializing VideoReader for source: %s", mask_credentials(actual_source))
     try:
         reader = VideoReader(actual_source)
@@ -319,9 +327,14 @@ def run_pipeline(
                 # Determine active required PPE rules based on dynamic rules configuration
                 enable_helmet = getattr(rules, "enable_no_helmet", True) if rules else True
                 enable_vest = getattr(rules, "enable_no_vest", True) if rules else True
+                enable_restricted = getattr(rules, "enable_restricted_area", True) if rules else True
 
                 associations = associate(detections)
                 frame_h, frame_w = frame.shape[:2]
+                pixel_roi = effective_roi
+                if effective_roi:
+                    from app.live_engine import resolve_roi_polygons_for_frame
+                    pixel_roi = resolve_roi_polygons_for_frame(effective_roi, frame_w, frame_h)
                 person_states = evaluate_safety(
                     detections,
                     associations,
@@ -329,14 +342,15 @@ def run_pipeline(
                     frame_h,
                     enable_no_helmet=enable_helmet,
                     enable_no_vest=enable_vest,
-                    roi_polygons=roi_polygons,
+                    roi_polygons=pixel_roi,
+                    enable_restricted_area=enable_restricted,
                 )
 
                 t_frame = (num - 1) / (reader.fps if reader.fps > 0 else 25.0)
                 confirmed = confirmation.update(t_frame, person_states, frame=frame, detections=detections)
 
                 # Draw visual bboxes on output frame
-                draw_detections(frame, detections, person_states=person_states, roi_polygons=roi_polygons)
+                draw_detections(frame, detections, person_states=person_states, roi_polygons=pixel_roi)
 
                 # Filter duplicates and produce final violations
                 for ev in dedup.filter(confirmed, detections, t_frame):

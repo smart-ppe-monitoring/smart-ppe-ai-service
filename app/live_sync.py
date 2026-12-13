@@ -35,6 +35,7 @@ from app.events.offline_buffer import pending_count
 from app.live_engine import (
     LiveEngineManager,
     LiveSessionLimitError,
+    MAX_ROI_POLYGONS,
     UUID_RE,
     _normalize_model_path,
     live_engine_manager,
@@ -46,62 +47,107 @@ from app.video.video_reader import mask_source
 logger = logging.getLogger("live_sync")
 
 
+def _extract_xy(pt: Any) -> Optional[tuple[float, float]]:
+    try:
+        if isinstance(pt, dict) and "x" in pt and "y" in pt:
+            return float(pt["x"]), float(pt["y"])
+        if isinstance(pt, (list, tuple)) and len(pt) >= 2:
+            return float(pt[0]), float(pt[1])
+    except (TypeError, ValueError):
+        return None
+    return None
+
+
+def _polygon_area(pts: Any) -> float:
+    if not isinstance(pts, list) or len(pts) < 3:
+        return 0.0
+    coords: list[tuple[float, float]] = []
+    for pt in pts:
+        xy = _extract_xy(pt)
+        if xy is None:
+            return 0.0
+        coords.append(xy)
+    area2 = 0.0
+    n = len(coords)
+    for i in range(n):
+        x1, y1 = coords[i]
+        x2, y2 = coords[(i + 1) % n]
+        area2 += x1 * y2 - x2 * y1
+    return abs(area2) * 0.5
+
+
+def _is_valid_polygon(pts: Any) -> bool:
+    return isinstance(pts, list) and len(pts) >= 3 and _polygon_area(pts) > 1e-6
+
+
+def _polygon_signature(pts: Any) -> Optional[tuple[tuple[float, float], ...]]:
+    if not isinstance(pts, list):
+        return None
+    sig: list[tuple[float, float]] = []
+    for pt in pts:
+        xy = _extract_xy(pt)
+        if xy is None:
+            return None
+        sig.append((round(xy[0], 4), round(xy[1], 4)))
+    return tuple(sig) if sig else None
+
+
 def _normalize_polygon_list(raw: Any) -> List[Any]:
     if not raw or not isinstance(raw, list):
         return []
     if len(raw) >= 3 and isinstance(raw[0], dict) and "x" in raw[0]:
-        return [raw]
+        return [raw] if _is_valid_polygon(raw) else []
     polygons: List[Any] = []
     for item in raw:
-        if isinstance(item, list) and len(item) >= 3:
+        if _is_valid_polygon(item):
             polygons.append(item)
         elif isinstance(item, dict):
             if item.get("enabled") is False:
                 continue
+            status = item.get("status")
+            if isinstance(status, str) and status.strip() and status.strip().upper() != "ACTIVE":
+                continue
             pts = (
-                item.get("polygon")
+                item.get("boundary")
+                or item.get("polygon")
                 or item.get("points")
                 or item.get("coordinates")
                 or item.get("vertices")
             )
-            if isinstance(pts, list) and len(pts) >= 3:
+            if _is_valid_polygon(pts):
                 polygons.append(pts)
     return polygons
 
 
-def _extract_roi_polygons_from_config(cfg: Optional[dict]) -> Optional[List[Any]]:
-    if not isinstance(cfg, dict):
-        return None
+def _extract_roi_polygons_from_config(
+    cfg: Optional[dict],
+    extra_restricted_areas: Optional[List[Any]] = None,
+) -> Optional[List[Any]]:
     polygons: List[Any] = []
-    # Ưu tiên roiPolygons (đa vùng ROI kèm tên/liên kết restrictedAreaId), fallback về roiPolygon cũ
-    raw_multi = _normalize_polygon_list(cfg.get("roiPolygons"))
-    if raw_multi:
-        polygons.extend(raw_multi)
-    else:
-        polygons.extend(_normalize_polygon_list(cfg.get("roiPolygon")))
+    seen_signatures: set[tuple[tuple[float, float], ...]] = set()
 
-    seen_signatures = {
-        tuple(
-            (round(float(pt["x"]), 4), round(float(pt["y"]), 4))
-            if isinstance(pt, dict)
-            else (round(float(pt[0]), 4), round(float(pt[1]), 4))
-            for pt in poly
-            if isinstance(pt, (dict, list, tuple))
-        )
-        for poly in polygons
-        if isinstance(poly, list)
-    }
-    for area_poly in _normalize_polygon_list(cfg.get("restrictedAreas")):
-        sig = tuple(
-            (round(float(pt["x"]), 4), round(float(pt["y"]), 4))
-            if isinstance(pt, dict)
-            else (round(float(pt[0]), 4), round(float(pt[1]), 4))
-            for pt in area_poly
-            if isinstance(pt, (dict, list, tuple))
-        )
-        if sig and sig not in seen_signatures:
-            seen_signatures.add(sig)
-            polygons.append(area_poly)
+    def _append_unique(items: List[Any]) -> None:
+        for poly in items:
+            sig = _polygon_signature(poly)
+            if sig and sig not in seen_signatures:
+                seen_signatures.add(sig)
+                polygons.append(poly)
+
+    if isinstance(cfg, dict):
+        # Ưu tiên roiPolygons (đa vùng ROI kèm tên/liên kết restrictedAreaId), fallback về roiPolygon cũ
+        raw_multi = _normalize_polygon_list(cfg.get("roiPolygons"))
+        if raw_multi:
+            _append_unique(raw_multi)
+        else:
+            _append_unique(_normalize_polygon_list(cfg.get("roiPolygon")))
+        _append_unique(_normalize_polygon_list(cfg.get("restrictedAreas")))
+
+    if extra_restricted_areas:
+        _append_unique(_normalize_polygon_list(extra_restricted_areas))
+
+    if len(polygons) > MAX_ROI_POLYGONS:
+        polygons = polygons[:MAX_ROI_POLYGONS]
+
     return polygons or None
 
 
@@ -620,12 +666,19 @@ class CameraSyncManager:
                 capture_fps = float(cfg.get("captureFps") or 10.0)
                 ai_fps = max(1.0, min(25.0, capture_fps))
                 target_fps = max(25.0, ai_fps)
-                roi_polygons = _extract_roi_polygons_from_config(cfg)
 
                 existing_session = self.manager.get_session(code)
                 rules = fetch_effective_rules_sync(
                     camera_id=cam.get("id"),
                     site_id=cam.get("siteId"),
+                )
+                roi_polygons = _extract_roi_polygons_from_config(
+                    cfg,
+                    extra_restricted_areas=(
+                        getattr(rules, "restricted_areas", None)
+                        if rules is not None
+                        else None
+                    ),
                 )
                 if rules is not None:
                     eff_no_helmet = bool(rules.enable_no_helmet)

@@ -486,8 +486,6 @@ async def start_production_live(
             source_val = raw_cam_source
         resolved_cam_code = str(cam.get("code") or req.camera_id)
         resolved_cam_uuid = str(cam.get("id") or req.camera_uuid or "") or None
-        if resolved_roi is None:
-            resolved_roi = _extract_roi_polygons_from_config(cam.get("config"))
         managed_flag = bool(resolved_site_id)
         dispatch_flag = LIVE_DISPATCH_ENABLED
 
@@ -496,6 +494,15 @@ async def start_production_live(
             resolved_cam_uuid,
             resolved_site_id,
         )
+        if resolved_roi is None:
+            resolved_roi = _extract_roi_polygons_from_config(
+                cam.get("config"),
+                extra_restricted_areas=(
+                    getattr(rules, "restricted_areas", None)
+                    if rules is not None
+                    else None
+                ),
+            )
         if rules is not None:
             eff_confirm_s = float(rules.helmet_confirmation_s)
             eff_confirm_vest_s = float(rules.vest_confirmation_s)

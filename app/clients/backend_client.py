@@ -57,6 +57,7 @@ class SafetyRulesConfig:
         model_path: Optional[str] = None,
         helmet_confirmation_s: Optional[float] = None,
         vest_confirmation_s: Optional[float] = None,
+        restricted_areas: Optional[list[dict[str, Any]]] = None,
     ):
         resolved_helmet = (
             helmet_confirmation_s
@@ -81,6 +82,9 @@ class SafetyRulesConfig:
         self.enable_no_vest = enable_no_vest
         self.enable_restricted_area = enable_restricted_area
         self.model_path = model_path
+        self.restricted_areas = [
+            area for area in (restricted_areas or []) if isinstance(area, dict)
+        ]
 
 
 _FALLBACK = SafetyRulesConfig(
@@ -111,6 +115,13 @@ def _parse_safety_rules_payload(data: dict) -> SafetyRulesConfig:
     if raw_vest is None:
         raw_vest = DEFAULT_CONFIRMATION_DURATION_VEST_S
 
+    raw_restricted_areas = data.get("restrictedAreas")
+    restricted_areas = (
+        [item for item in raw_restricted_areas if isinstance(item, dict)]
+        if isinstance(raw_restricted_areas, list)
+        else []
+    )
+
     return SafetyRulesConfig(
         confidence=float(data.get("confidenceThreshold", DEFAULT_CONFIDENCE_THRESHOLD)),
         helmet_confirmation_s=float(raw_helmet),
@@ -120,6 +131,7 @@ def _parse_safety_rules_payload(data: dict) -> SafetyRulesConfig:
         enable_no_vest=bool(data.get("enableNoVest", rules_dict.get("enableNoVest", True))),
         enable_restricted_area=bool(data.get("enableRestrictedArea", rules_dict.get("enableRestrictedArea", False))),
         model_path=model_path,
+        restricted_areas=restricted_areas,
     )
 
 
