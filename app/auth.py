@@ -100,6 +100,9 @@ _SAFETY_OFFICER_FALLBACK_PERMS: Set[str] = {
 
 _ROOT_DIR = Path(__file__).resolve().parent.parent
 
+_static_key_lock = threading.Lock()
+_static_pem_cache: Optional[tuple[tuple[str, str, Optional[int]], rsa.RSAPublicKey]] = None
+
 _jwks_lock = threading.Lock()
 _jwks_cached_keys: list[tuple[Optional[str], rsa.RSAPublicKey]] = []
 _jwks_cached_at: float = 0.0
@@ -107,8 +110,10 @@ _jwks_last_forced_refresh_at: float = 0.0
 
 
 def clear_auth_caches() -> None:
-    """Xóa cache JWKS trong bộ nhớ (hữu ích cho test hoặc key rotation tức thì)."""
-    global _jwks_cached_keys, _jwks_cached_at, _jwks_last_forced_refresh_at
+    """Xóa cache JWKS và static PEM trong bộ nhớ (hữu ích cho test hoặc key rotation tức thì)."""
+    global _jwks_cached_keys, _jwks_cached_at, _jwks_last_forced_refresh_at, _static_pem_cache
+    with _static_key_lock:
+        _static_pem_cache = None
     with _jwks_lock:
         _jwks_cached_keys = []
         _jwks_cached_at = 0.0
@@ -179,11 +184,18 @@ def _extract_jwt_token(request: Request) -> Optional[str]:
 
 
 def _load_static_pem_key() -> Optional[rsa.RSAPublicKey]:
+    global _static_pem_cache
     pem_text = (getattr(config, "JWT_PUBLIC_KEY", "") or "").strip()
     if pem_text:
+        cache_sig = (pem_text, "", None)
+        with _static_key_lock:
+            if _static_pem_cache is not None and _static_pem_cache[0] == cache_sig:
+                return _static_pem_cache[1]
         try:
             key = load_pem_public_key(pem_text.encode("utf-8"))
             if isinstance(key, rsa.RSAPublicKey):
+                with _static_key_lock:
+                    _static_pem_cache = (cache_sig, key)
                 return key
         except Exception as e:
             logger.warning("Failed loading JWT_PUBLIC_KEY PEM: %s", type(e).__name__)
@@ -195,8 +207,16 @@ def _load_static_pem_key() -> Optional[rsa.RSAPublicKey]:
         for candidate in candidates:
             try:
                 if candidate.is_file():
-                    key = load_pem_public_key(candidate.read_bytes())
+                    resolved_cand = candidate.resolve()
+                    mtime_ns = resolved_cand.stat().st_mtime_ns
+                    cache_sig = ("", str(resolved_cand), mtime_ns)
+                    with _static_key_lock:
+                        if _static_pem_cache is not None and _static_pem_cache[0] == cache_sig:
+                            return _static_pem_cache[1]
+                    key = load_pem_public_key(resolved_cand.read_bytes())
                     if isinstance(key, rsa.RSAPublicKey):
+                        with _static_key_lock:
+                            _static_pem_cache = (cache_sig, key)
                         return key
             except Exception as e:
                 logger.warning("Failed reading JWT public key file %s: %s", candidate, type(e).__name__)

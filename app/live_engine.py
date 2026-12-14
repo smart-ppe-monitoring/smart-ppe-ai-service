@@ -14,7 +14,7 @@ Quét AI thời gian thực (quét tới đâu phát tới đó) phục vụ:
 import asyncio
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import hashlib
 import logging
 import os
@@ -109,6 +109,18 @@ def _acquire_detector(model_path: str, conf: float, device: str, imgsz: int) -> 
                 det.imgsz = imgsz
                 det.reset_tracker()
                 return det, use_lock
+
+        # Evict idle LRU detectors BEFORE loading new weights into RAM to avoid 2x memory spike on hot-reload
+        while len(_DETECTOR_POOL) >= max(1, _DETECTOR_POOL_CAP):
+            evict_idx = None
+            for idx, (_k, _d, candidate_lock) in enumerate(_DETECTOR_POOL):
+                if candidate_lock.acquire(blocking=False):
+                    candidate_lock.release()
+                    evict_idx = idx
+                    break
+            if evict_idx is None:
+                break
+            _DETECTOR_POOL.pop(evict_idx)
 
     # Chưa có sẵn trong pool -> tải mới ngoài lock để không chặn luồng khác
     det = Detector(model_path=model_path, conf=conf, device=device, imgsz=imgsz).load()
@@ -380,7 +392,8 @@ class LiveStreamSession:
         self._infer_latencies_ms: List[float] = []
         self._e2e_latencies_ms: List[float] = []
         self._telemetry_frames_delta: int = 0
-        self._telemetry_window_start_t: float = time.monotonic()
+        self._telemetry_window_start_t: Optional[float] = None
+        self._telemetry_paused_at_t: Optional[float] = None
 
         # Realtime Metrics (D08.pdf Mục 2.8 & 6.3)
         self.metrics: Dict[str, Any] = {
@@ -984,6 +997,12 @@ class LiveStreamSession:
             self._infer_latencies_ms.append(float(infer_ms))
             if len(self._infer_latencies_ms) > 500:
                 self._infer_latencies_ms.pop(0)
+            now_mono = time.monotonic()
+            if self._telemetry_window_start_t is None:
+                self._telemetry_window_start_t = now_mono
+            elif self._telemetry_paused_at_t is not None:
+                self._telemetry_window_start_t += max(0.0, now_mono - self._telemetry_paused_at_t)
+                self._telemetry_paused_at_t = None
             self._telemetry_frames_delta += 1
             p95_infer = float(np.percentile(self._infer_latencies_ms, 95))
             self.metrics["ai_fps_actual"] = round(float(len(ai_fps_window)), 1)
@@ -1028,11 +1047,13 @@ class LiveStreamSession:
             infer_samples = list(self._infer_latencies_ms)
             e2e_samples = list(self._e2e_latencies_ms)
             prev_start_t = self._telemetry_window_start_t
+            prev_paused_t = self._telemetry_paused_at_t
             now_t = time.monotonic()
 
             self._telemetry_frames_delta = 0
             self._infer_latencies_ms.clear()
             self._e2e_latencies_ms.clear()
+            self._telemetry_paused_at_t = None
             self._telemetry_window_start_t = now_t
 
             fallback_latency = float(self.metrics.get("inference_latency_ms") or 1.0)
@@ -1042,7 +1063,11 @@ class LiveStreamSession:
                 else None
             )
 
-        elapsed_s = max(0.001, now_t - prev_start_t)
+        if prev_start_t is None:
+            elapsed_s = 1.0
+        else:
+            effective_end_t = prev_paused_t if prev_paused_t is not None else now_t
+            elapsed_s = max(0.001, effective_end_t - prev_start_t)
         fps_val = round(max(0.01, min(TELEMETRY_MAX_FPS, frames / elapsed_s)), 2)
         raw_avg_lat = float(np.mean(infer_samples)) if infer_samples else fallback_latency
         avg_lat_val = round(max(0.01, min(TELEMETRY_MAX_LATENCY_MS, raw_avg_lat)), 2)
@@ -1054,9 +1079,11 @@ class LiveStreamSession:
             else None
         )
         frame_count_val = max(1, min(TELEMETRY_MAX_FRAME_COUNT, int(frames)))
+        vn_stat_date = datetime.now(timezone(timedelta(hours=7))).strftime("%Y-%m-%d")
 
         payload: Dict[str, Any] = {
             "cameraId": target_cam_uuid,
+            "statDate": vn_stat_date,
             "fps": fps_val,
             "latencyMs": avg_lat_val,
             "p95LatencyMs": p95_lat_val,
@@ -1066,6 +1093,7 @@ class LiveStreamSession:
             payload["modelVersionId"] = resolved_mv_id
         if e2e_val is not None:
             payload["e2eAlertLatencyMs"] = e2e_val
+            payload["e2eAlertCount"] = len(e2e_samples)
 
         rollback = {
             "frames": frames,
@@ -1093,7 +1121,9 @@ class LiveStreamSession:
                 combined_e2e = e2e_restored + self._e2e_latencies_ms
                 self._e2e_latencies_ms = combined_e2e[-200:]
             old_start = rollback.get("start_t")
-            if isinstance(old_start, (int, float)) and old_start < self._telemetry_window_start_t:
+            if isinstance(old_start, (int, float)) and (
+                self._telemetry_window_start_t is None or old_start < self._telemetry_window_start_t
+            ):
                 self._telemetry_window_start_t = float(old_start)
 
     def _ai_worker_loop(
@@ -1240,6 +1270,9 @@ class LiveStreamSession:
                     self.reconnect_count += 1
                     self.metrics["reconnect_count"] = self.reconnect_count
                     self.status = "reconnecting"
+                    with self._lock:
+                        if self._telemetry_paused_at_t is None and self._telemetry_window_start_t is not None:
+                            self._telemetry_paused_at_t = time.monotonic()
                     delay = min(RECONNECT_MAX_DELAY_S, RECONNECT_BASE_DELAY_S * (2 ** min(reconnect_attempt - 1, 5)))
                     self._push_status_splash(
                         f"CAM: {self.camera_id} - MAT KET NOI",
@@ -1406,6 +1439,9 @@ class LiveStreamSession:
                     self.reconnect_count += 1
                     self.metrics["reconnect_count"] = self.reconnect_count
                     self.status = "reconnecting"
+                    with self._lock:
+                        if self._telemetry_paused_at_t is None and self._telemetry_window_start_t is not None:
+                            self._telemetry_paused_at_t = time.monotonic()
                     delay = min(RECONNECT_MAX_DELAY_S, RECONNECT_BASE_DELAY_S * (2 ** min(reconnect_attempt - 1, 5)))
                     logger.warning(
                         "[%s] Stream ended unexpectedly, reconnecting in %.1fs (attempt %d)",
@@ -1576,7 +1612,19 @@ class LiveEngineManager:
         self._sessions: Dict[str, LiveStreamSession] = {}
         self._lock = threading.Lock()
         self.max_sessions = max(1, int(max_sessions))
+        self._telemetry_flush_callback = None
         _set_detector_pool_cap(self.max_sessions)
+
+    def set_telemetry_flush_callback(self, callback) -> None:
+        self._telemetry_flush_callback = callback
+
+    def _flush_session_telemetry(self, session: Optional[LiveStreamSession]) -> None:
+        cb = self._telemetry_flush_callback
+        if session is not None and callable(cb):
+            try:
+                cb(session)
+            except Exception as exc:
+                logger.debug("[%s] Pre-stop telemetry flush skipped: %s", getattr(session, "camera_id", "?"), exc)
 
     @staticmethod
     def register_evidence(
@@ -1726,6 +1774,7 @@ class LiveEngineManager:
                     )
 
         if session_to_stop is not None:
+            self._flush_session_telemetry(session_to_stop)
             session_to_stop.stop()
 
         session = LiveStreamSession(
@@ -1780,11 +1829,12 @@ class LiveEngineManager:
         with self._lock:
             session = self._sessions.pop(camera_id, None)
         if session:
+            self._flush_session_telemetry(session)
             session.stop()
             return True
         return False
 
-    def list_sessions(self) -> List[Dict[str, Any]]:
+    def list_sessions(self, redact_model_path: bool = False) -> List[Dict[str, Any]]:
         self.prune_stale_sessions()
         with self._lock:
             return [
@@ -1794,7 +1844,11 @@ class LiveEngineManager:
                     "site_id": s.site_id,
                     "status": s.status,
                     "managed": s.managed,
-                    "model_path": s.model_path,
+                    "model_path": (
+                        Path(s.model_path).name
+                        if redact_model_path and s.model_path
+                        else s.model_path
+                    ),
                     "model_version_id": s.model_version_id,
                     "reconnect_count": s.reconnect_count,
                     "dispatch_enabled": s.dispatch_enabled,

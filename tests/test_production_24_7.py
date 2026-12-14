@@ -883,10 +883,10 @@ def test_production_upload_auth_rbac_and_validation(prod_client, tmp_path, monke
 
 
 def test_production_upload_then_list_videos_and_start_live(prod_client, tmp_path, monkeypatch):
-    from app.live_api import create_common_live_router
+    from app.live_api import create_common_live_router, load_upload_metadata as _orig_load_meta
 
     monkeypatch.setattr(prod_server, "UPLOAD_DIR", tmp_path)
-    # Rebind live router upload_dir for this test client if needed by patching scan_uploaded_videos / resolve_live_source
+    # Rebind live router upload_dir for this test client if needed by patching scan_uploaded_videos / load_upload_metadata
     orig_routes = list(prod_app.router.routes)
     test_router = create_common_live_router(
         models_dir=prod_server.MODELS_DIR,
@@ -897,7 +897,8 @@ def test_production_upload_then_list_videos_and_start_live(prod_client, tmp_path
     with patch("app.live_api.scan_uploaded_videos", side_effect=lambda _d: [
         {"filename": p.name, "stem": p.stem, "size_mb": round(p.stat().st_size / (1024 * 1024), 2)}
         for p in sorted(tmp_path.glob("*")) if p.is_file() and p.stat().st_size > 10000
-    ]), patch("app.live_engine.VideoReader"), patch("app.live_engine.Detector"):
+    ]), patch("app.live_api.load_upload_metadata", side_effect=lambda _d: _orig_load_meta(tmp_path)), \
+       patch("app.live_engine.VideoReader"), patch("app.live_engine.Detector"):
         mgr_hdrs = _auth_headers(role="SAFETY_MANAGER", site_id="0199a001-0000-7000-8000-0000000000aa")
         valid_mp4 = b"\x00\x00\x00\x18ftypisom" + (b"\x00" * 16384)
         up = prod_client.post(
@@ -911,11 +912,25 @@ def test_production_upload_then_list_videos_and_start_live(prod_client, tmp_path
         job_id = up_json["job_id"]
         assert filename == f"{job_id}.mp4"
 
-        # Caller with PPE_MODEL_MANAGE can list /api/live/videos
-        model_hdrs = _auth_headers(role="CUSTOM", permissions=["PPE_MODEL_MANAGE"])
+        # Same-site caller with PPE_MODEL_MANAGE can list /api/live/videos; other-site caller is isolated
+        model_hdrs = _auth_headers(
+            role="CUSTOM",
+            permissions=["PPE_MODEL_MANAGE"],
+            site_id="0199a001-0000-7000-8000-0000000000aa",
+        )
         vids = prod_client.get("/api/live/videos", headers=model_hdrs)
         assert vids.status_code == 200
         assert any(v["filename"] == filename for v in vids.json())
+
+        other_site_hdrs = _auth_headers(
+            user_id="0199a001-0000-7000-8000-0000000000cc",
+            role="CUSTOM",
+            permissions=["PPE_MODEL_MANAGE"],
+            site_id="0199a001-0000-7000-8000-0000000000bb",
+        )
+        other_vids = prod_client.get("/api/live/videos", headers=other_site_hdrs)
+        assert other_vids.status_code == 200
+        assert not any(v["filename"] == filename for v in other_vids.json())
 
         # Start live session using uploaded filename -> dispatch_enabled=False
         started = prod_client.post(

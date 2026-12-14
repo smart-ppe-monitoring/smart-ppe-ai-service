@@ -175,8 +175,14 @@ def resolve_model_path(model_name: Optional[str], models_dir: Path) -> Optional[
 def scan_models_from_disk(models_dir: Path) -> list[dict]:
     available = []
     if models_dir.exists():
-        pt_files = [p for p in models_dir.glob("*.pt") if p.stat().st_size > 1000]
-        names = {p.name for p in pt_files}
+        weight_files = [
+            p
+            for p in models_dir.iterdir()
+            if p.is_file()
+            and p.suffix.lower() in (".pt", ".onnx")
+            and p.stat().st_size > 1000
+        ]
+        names = {p.name for p in weight_files}
         configured_name = Path(config.YOLO_MODEL_PATH).name if config.YOLO_MODEL_PATH else ""
         if configured_name in names:
             default_name = configured_name
@@ -185,7 +191,7 @@ def scan_models_from_disk(models_dir: Path) -> list[dict]:
         else:
             default_name = ""
 
-        for p in pt_files:
+        for p in weight_files:
             available.append({
                 "name": p.stem,
                 "path": f"models/{p.name}",
@@ -248,12 +254,10 @@ def can_access_uploaded_file(
 ) -> bool:
     if auth is None or auth.is_internal or auth.is_admin or auth.site_ids is None:
         return True
-    if auth.has_any_permission((PERM_PPE_MODEL_MANAGE,)):
-        return True
     meta_map = load_upload_metadata(upload_dir)
     entry = meta_map.get(filename)
     if not isinstance(entry, dict):
-        # Legacy upload chưa có metadata -> chỉ ADMIN/INTERNAL/MODEL_MANAGE được thấy
+        # Legacy upload chưa có metadata -> chỉ ADMIN/INTERNAL được thấy
         return False
     owner_uid = entry.get("user_id")
     owner_sid = entry.get("site_id")
@@ -285,7 +289,7 @@ def is_valid_video_magic(header: bytes) -> bool:
     if header[4:8] in (b"ftyp", b"moov", b"mdat", b"wide", b"skip", b"free"):
         return True
     # QuickTime box lengths with qt brand at offset 4
-    if header[:4] in (b"\x00\x00\x00\x14", b"\x00\x00\x00\x20"):
+    if header[:4] in (b"\x00\x00\x00\x14", b"\x00\x00\x00\x20") and header[4:8] in (b"ftyp", b"qt  "):
         return True
     # AVI (RIFF ... AVI  / AVIX)
     if header[:4] == b"RIFF" and header[8:12] in (b"AVI ", b"AVIX"):
@@ -504,7 +508,7 @@ def create_common_live_router(
         if not session:
             raise HTTPException(404, f"Không tìm thấy phiên phát cho camera {camera_id}")
         _assert_session_access(session, auth, enforce_auth)
-        active_config = (
+        raw_active_cfg = (
             session.get_active_config()
             if callable(getattr(session, "get_active_config", None))
             else {
@@ -521,6 +525,19 @@ def create_common_live_router(
                 "enable_scene_cut": getattr(session, "enable_scene_cut", None),
             }
         )
+        should_redact_model_path = (
+            enforce_auth
+            and auth is not None
+            and not (auth.is_internal or auth.is_admin)
+        )
+        active_config = dict(raw_active_cfg) if isinstance(raw_active_cfg, dict) else raw_active_cfg
+        if (
+            should_redact_model_path
+            and isinstance(active_config, dict)
+            and active_config.get("model_path")
+        ):
+            active_config["model_path"] = Path(str(active_config["model_path"])).name
+
         return {
             "camera_id": session.camera_id,
             "camera_uuid": session.camera_uuid,
@@ -528,7 +545,11 @@ def create_common_live_router(
             "status": session.status,
             "managed": session.managed,
             "dispatch_enabled": bool(getattr(session, "dispatch_enabled", False)),
-            "model_path": session.model_path,
+            "model_path": (
+                Path(str(session.model_path)).name
+                if should_redact_model_path and session.model_path
+                else session.model_path
+            ),
             "model_version_id": session.model_version_id,
             "reconnect_count": session.reconnect_count,
             "active_viewers": getattr(session, "active_viewers", 0),
@@ -588,7 +609,12 @@ def create_common_live_router(
         auth: Optional[AuthContext] = Depends(camera_read_dep),
     ):
         response.headers["X-Live-Max-Sessions"] = str(live_engine_manager.get_max_sessions())
-        sessions = live_engine_manager.list_sessions()
+        should_redact = (
+            enforce_auth
+            and auth is not None
+            and not (auth.is_internal or auth.is_admin)
+        )
+        sessions = live_engine_manager.list_sessions(redact_model_path=should_redact)
         if (
             enforce_auth
             and auth is not None

@@ -6,6 +6,7 @@ Không gọi Identity Service để kiểm tra quyền (Decentralized Auth).
 import logging
 import math
 import re
+import threading
 from typing import Any, Optional
 import httpx
 from app import config
@@ -93,6 +94,34 @@ _FALLBACK = SafetyRulesConfig(
     vest_confirmation_s=float(DEFAULT_CONFIRMATION_DURATION_VEST_S),
     cooldown_s=DEFAULT_COOLDOWN_DURATION_S,
 )
+
+_SYNC_CLIENT_LOCK = threading.Lock()
+_SHARED_SYNC_CLIENT: Optional[httpx.Client] = None
+_REAL_HTTPX_CLIENT = httpx.Client
+
+
+def _get_shared_sync_client() -> httpx.Client:
+    """Trả về shared httpx.Client (connection pooling + HTTP keep-alive thread-safe)."""
+    global _SHARED_SYNC_CLIENT
+    client = _SHARED_SYNC_CLIENT
+    if client is not None and not client.is_closed:
+        return client
+    with _SYNC_CLIENT_LOCK:
+        if _SHARED_SYNC_CLIENT is None or _SHARED_SYNC_CLIENT.is_closed:
+            _SHARED_SYNC_CLIENT = _REAL_HTTPX_CLIENT(
+                timeout=5.0,
+                limits=httpx.Limits(max_connections=32, max_keepalive_connections=16),
+            )
+        return _SHARED_SYNC_CLIENT
+
+
+def _sync_request(method: str, url: str, *, timeout: float, **kwargs) -> httpx.Response:
+    if httpx.Client is _REAL_HTTPX_CLIENT:
+        client = _get_shared_sync_client()
+        return client.request(method.upper(), url, timeout=timeout, **kwargs)
+    with httpx.Client(timeout=timeout) as client:
+        req_fn = getattr(client, method.lower())
+        return req_fn(url, **kwargs)
 
 
 def _parse_safety_rules_payload(data: dict) -> SafetyRulesConfig:
@@ -200,14 +229,13 @@ def fetch_effective_rules_sync(
     if site_id:
         params["siteId"] = str(site_id)
     try:
-        with httpx.Client(timeout=2.5) as client:
-            resp = client.get(url, params=params, headers=_get_internal_m2m_headers())
-            resp.raise_for_status()
-            payload = resp.json()
-            data = payload.get("data") if isinstance(payload, dict) else None
-            if not isinstance(data, dict):
-                return None
-            return _parse_safety_rules_payload(data)
+        resp = _sync_request("GET", url, params=params, headers=_get_internal_m2m_headers(), timeout=2.5)
+        resp.raise_for_status()
+        payload = resp.json()
+        data = payload.get("data") if isinstance(payload, dict) else None
+        if not isinstance(data, dict):
+            return None
+        return _parse_safety_rules_payload(data)
     except Exception as exc:
         logger.debug("Sync effective safety rules fetch skipped (%s): %s", camera_id or site_id, mask_source(str(exc)))
         return None
@@ -227,13 +255,12 @@ def check_internal_camera_exists_sync(
     url = f"{base_url}/api/v1/cameras/internal/lookup"
     params = {"id": str(camera_id)} if camera_id else {"code": str(code).upper()}
     try:
-        with httpx.Client(timeout=2.5) as client:
-            resp = client.get(url, params=params, headers=_get_internal_m2m_headers())
-            if resp.status_code == 200:
-                return True
-            if resp.status_code == 404:
-                return False
-            return None
+        resp = _sync_request("GET", url, params=params, headers=_get_internal_m2m_headers(), timeout=2.5)
+        if resp.status_code == 200:
+            return True
+        if resp.status_code == 404:
+            return False
+        return None
     except Exception as exc:
         logger.debug("Camera existence check skipped (%s): %s", code or camera_id, mask_source(str(exc)))
         return None
@@ -248,12 +275,11 @@ def fetch_internal_active_streams_sync(status: str = "ONLINE") -> Optional[list[
     base_url = getattr(config, "CAMERA_SERVICE_URL", "http://localhost:8892").rstrip("/")
     url = f"{base_url}/api/v1/cameras/internal/active-streams"
     try:
-        with httpx.Client(timeout=5.0) as client:
-            resp = client.get(url, params={"status": status}, headers=_get_internal_m2m_headers())
-            resp.raise_for_status()
-            payload = resp.json()
-            data = payload.get("data") if isinstance(payload, dict) else None
-            return data if isinstance(data, list) else []
+        resp = _sync_request("GET", url, params={"status": status}, headers=_get_internal_m2m_headers(), timeout=5.0)
+        resp.raise_for_status()
+        payload = resp.json()
+        data = payload.get("data") if isinstance(payload, dict) else None
+        return data if isinstance(data, list) else []
     except Exception as exc:
         logger.warning("Failed to fetch internal active streams from Camera Service: %s", mask_source(str(exc)))
         return None
@@ -270,14 +296,13 @@ def lookup_internal_camera_sync(camera_id: Optional[str] = None, code: Optional[
     url = f"{base_url}/api/v1/cameras/internal/lookup"
     params = {"id": camera_id} if camera_id else {"code": str(code).upper()}
     try:
-        with httpx.Client(timeout=4.0) as client:
-            resp = client.get(url, params=params, headers=_get_internal_m2m_headers())
-            if resp.status_code == 404:
-                return None
-            resp.raise_for_status()
-            payload = resp.json()
-            data = payload.get("data") if isinstance(payload, dict) else None
-            return data if isinstance(data, dict) else None
+        resp = _sync_request("GET", url, params=params, headers=_get_internal_m2m_headers(), timeout=4.0)
+        if resp.status_code == 404:
+            return None
+        resp.raise_for_status()
+        payload = resp.json()
+        data = payload.get("data") if isinstance(payload, dict) else None
+        return data if isinstance(data, dict) else None
     except Exception as exc:
         logger.warning("Failed internal camera lookup (%s): %s", code or camera_id, mask_source(str(exc)))
         return None
@@ -295,18 +320,17 @@ def fetch_dynamic_live_max_sessions_sync() -> Optional[int]:
     if gw_secret:
         headers["x-gateway-secret"] = gw_secret
     try:
-        with httpx.Client(timeout=4.0) as client:
-            resp = client.get(url, headers=headers)
-            resp.raise_for_status()
-            payload = resp.json()
-            data = payload.get("data") if isinstance(payload, dict) else None
-            if not isinstance(data, dict):
-                return None
-            raw_val = data.get("ai.live_max_sessions")
-            if raw_val is None:
-                return None
-            parsed = int(raw_val)
-            return max(1, min(256, parsed))
+        resp = _sync_request("GET", url, headers=headers, timeout=4.0)
+        resp.raise_for_status()
+        payload = resp.json()
+        data = payload.get("data") if isinstance(payload, dict) else None
+        if not isinstance(data, dict):
+            return None
+        raw_val = data.get("ai.live_max_sessions")
+        if raw_val is None:
+            return None
+        parsed = int(raw_val)
+        return max(1, min(256, parsed))
     except Exception as exc:
         logger.debug("Dynamic ai.live_max_sessions fetch skipped (%s)", exc)
         return None
@@ -323,14 +347,13 @@ def fetch_internal_active_model_version_sync(
     url = f"{base_url}{HTTP_REPORTING_INTERNAL_ACTIVE_MODEL}"
     params = {"modelType": model_type} if model_type else {}
     try:
-        with httpx.Client(timeout=3.0) as client:
-            resp = client.get(url, params=params, headers=_get_internal_m2m_headers())
-            if resp.status_code == 404:
-                return None
-            resp.raise_for_status()
-            payload = resp.json()
-            data = payload.get("data") if isinstance(payload, dict) else None
-            return data if isinstance(data, dict) else None
+        resp = _sync_request("GET", url, params=params, headers=_get_internal_m2m_headers(), timeout=3.0)
+        if resp.status_code == 404:
+            return None
+        resp.raise_for_status()
+        payload = resp.json()
+        data = payload.get("data") if isinstance(payload, dict) else None
+        return data if isinstance(data, dict) else None
     except Exception as exc:
         logger.debug("Active model version fetch skipped (%s)", exc)
         return None
@@ -380,19 +403,27 @@ def push_ai_performance_telemetry_sync(payload: dict[str, Any]) -> bool:
             except (TypeError, ValueError):
                 pass
 
+    raw_e2e_count = payload.get("e2eAlertCount")
+    if raw_e2e_count is not None:
+        try:
+            e2e_count_val = int(raw_e2e_count)
+            if e2e_count_val > 0:
+                clean_payload["e2eAlertCount"] = e2e_count_val
+        except (TypeError, ValueError):
+            pass
+
     base_url = getattr(config, "REPORTING_SERVICE_URL", "http://localhost:8894").rstrip("/")
     url = f"{base_url}{HTTP_REPORTING_INTERNAL_TELEMETRY}"
     try:
-        with httpx.Client(timeout=3.0) as client:
-            resp = client.post(url, json=clean_payload, headers=_get_internal_m2m_headers())
-            if 200 <= resp.status_code < 300:
-                return True
-            logger.warning(
-                "Reporting telemetry push rejected (HTTP %d) for camera %s",
-                resp.status_code,
-                camera_id,
-            )
-            return False
+        resp = _sync_request("POST", url, json=clean_payload, headers=_get_internal_m2m_headers(), timeout=3.0)
+        if 200 <= resp.status_code < 300:
+            return True
+        logger.warning(
+            "Reporting telemetry push rejected (HTTP %d) for camera %s",
+            resp.status_code,
+            camera_id,
+        )
+        return False
     except Exception as exc:
         logger.debug("Reporting telemetry push skipped for camera %s (%s)", camera_id, mask_source(str(exc)))
         return False
@@ -427,16 +458,15 @@ def resolve_media_video_presign_info_sync(
     url = f"{base_url}/api/v1/files/internal/camera-videos/{cleaned_id}/presign"
     params = {"siteId": str(site_id)} if site_id else {}
     try:
-        with httpx.Client(timeout=4.0) as client:
-            resp = client.get(url, params=params, headers=_get_internal_m2m_headers())
-            resp.raise_for_status()
-            payload = resp.json()
-            data = payload.get("data") if isinstance(payload, dict) else None
-            if isinstance(data, dict):
-                presigned = data.get("presignedUrl")
-                if isinstance(presigned, str) and presigned.startswith(("http://", "https://")):
-                    return data
-            return None
+        resp = _sync_request("GET", url, params=params, headers=_get_internal_m2m_headers(), timeout=4.0)
+        resp.raise_for_status()
+        payload = resp.json()
+        data = payload.get("data") if isinstance(payload, dict) else None
+        if isinstance(data, dict):
+            presigned = data.get("presignedUrl")
+            if isinstance(presigned, str) and presigned.startswith(("http://", "https://")):
+                return data
+        return None
     except Exception as exc:
         logger.warning(
             "Failed resolving private camera-video presigned URL (%s): %s",

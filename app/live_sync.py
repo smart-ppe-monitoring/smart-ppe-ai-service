@@ -232,10 +232,28 @@ class CameraSyncManager:
         self.last_model_sync_at: Optional[str] = None
         self._loaded_model_version_id: Optional[str] = None
         self._last_model_poll_monotonic: float = 0.0
+        self._deploy_generation: int = 0
         self.last_telemetry_push_at: Optional[str] = None
         self.last_telemetry_pushed_count: int = 0
         self.last_telemetry_failed_count: int = 0
         self._last_telemetry_monotonic: float = 0.0
+        if hasattr(self.manager, "set_telemetry_flush_callback"):
+            self.manager.set_telemetry_flush_callback(self.flush_session_telemetry)
+
+    def flush_session_telemetry(self, sess: Any) -> bool:
+        """Best-effort flush telemetry tích lũy trước khi dừng hoặc đổi model session."""
+        if not self.telemetry_enabled or sess is None:
+            return False
+        drained = sess.drain_telemetry_batch(
+            default_model_version_id=self.loaded_model_version_id,
+        )
+        if not drained:
+            return False
+        payload, rollback = drained
+        if push_ai_performance_telemetry_sync(payload):
+            return True
+        sess.restore_telemetry_batch(rollback)
+        return False
 
     @property
     def loaded_model_version_id(self) -> Optional[str]:
@@ -275,16 +293,29 @@ class CameraSyncManager:
         sessions_to_reload: List[Any],
         resolved_local_path: str,
         target_mv_id: Optional[str],
+        expected_generation: Optional[int] = None,
     ) -> int:
         reloaded = 0
+        failed = 0
         with self._sync_lock:
             for sess in sessions_to_reload:
+                if expected_generation is not None and self._deploy_generation != expected_generation:
+                    logger.info(
+                        "Stopping stale model hot-reload (gen=%s != current=%s)",
+                        expected_generation,
+                        self._deploy_generation,
+                    )
+                    return reloaded
                 try:
                     self.manager.start_session(
                         camera_id=sess.camera_id,
                         camera_uuid=sess.camera_uuid,
                         source=sess.source,
+                        logical_source=getattr(sess, "logical_source", None),
+                        trusted_internal_media=bool(getattr(sess, "trusted_internal_media", False)),
                         site_id=sess.site_id,
+                        owner_user_id=getattr(sess, "owner_user_id", None),
+                        owner_site_id=getattr(sess, "owner_site_id", None),
                         model_path=resolved_local_path,
                         model_version_id=target_mv_id,
                         target_fps=sess.target_fps,
@@ -305,11 +336,24 @@ class CameraSyncManager:
                     )
                     reloaded += 1
                 except Exception as reload_err:
+                    failed += 1
                     logger.warning(
                         "[%s] Failed hot-reloading deployed model '%s': %s",
                         sess.camera_id,
                         resolved_local_path,
                         reload_err,
+                    )
+
+            if expected_generation is None or self._deploy_generation == expected_generation:
+                if failed > 0:
+                    self.active_model_sync_status = "reload_error"
+                    self.active_model_sync_message = (
+                        f"Loaded {Path(resolved_local_path).name} but failed reloading {failed} camera session(s)"
+                    )
+                else:
+                    self.active_model_sync_status = "synced"
+                    self.active_model_sync_message = (
+                        f"Loaded local weights {Path(resolved_local_path).name}"
                     )
         return reloaded
 
@@ -318,8 +362,16 @@ class CameraSyncManager:
         sessions_to_reload: List[Any],
         resolved_local_path: str,
         target_mv_id: Optional[str],
+        expected_generation: Optional[int] = None,
     ) -> None:
-        self._perform_session_reloads(sessions_to_reload, resolved_local_path, target_mv_id)
+        self._perform_session_reloads(
+            sessions_to_reload,
+            resolved_local_path,
+            target_mv_id,
+            expected_generation=expected_generation,
+        )
+        if expected_generation is not None and self._deploy_generation != expected_generation:
+            return
         try:
             self.sync_once()
         except Exception as exc:
@@ -350,6 +402,9 @@ class CameraSyncManager:
                 else None
             )
             self.last_model_sync_at = now_iso
+
+            self._deploy_generation += 1
+            generation = self._deploy_generation
 
             resolved_local_path = _resolve_safe_local_model_path(model_path, target_models_dir)
             reloaded_sessions = 0
@@ -383,9 +438,13 @@ class CameraSyncManager:
                 if to_reload:
                     if async_reload:
                         reloaded_sessions = len(to_reload)
+                        self.active_model_sync_status = "reloading"
+                        self.active_model_sync_message = (
+                            f"Scheduled hot-reload for {reloaded_sessions} camera session(s) using {Path(resolved_local_path).name}"
+                        )
                         threading.Thread(
                             target=self._reload_and_sync_background,
-                            args=(to_reload, resolved_local_path, self.active_model_version_id),
+                            args=(to_reload, resolved_local_path, self.active_model_version_id, generation),
                             daemon=True,
                             name="model-hot-reload",
                         ).start()
@@ -394,14 +453,16 @@ class CameraSyncManager:
                             to_reload,
                             resolved_local_path,
                             self.active_model_version_id,
+                            expected_generation=generation,
                         )
 
                 logger.info(
-                    "Applied deployed AI model sync (%s v%s, path=%s, reloaded=%d)",
+                    "Applied deployed AI model sync (%s v%s, path=%s, reloaded=%d, status=%s)",
                     self.active_model_version_id or "unknown",
                     self.active_model_version or "unknown",
                     Path(resolved_local_path).name,
                     reloaded_sessions,
+                    self.active_model_sync_status,
                 )
                 return {
                     "applied": True,
@@ -412,7 +473,7 @@ class CameraSyncManager:
                     "model_path": resolved_local_path,
                     "expected_model_path": self.active_model_expected_path,
                     "reloaded_sessions": reloaded_sessions,
-                    "reason": "model_reloaded",
+                    "reason": "model_reloading_async" if (to_reload and async_reload) else "model_reloaded",
                     "message": self.active_model_sync_message,
                 }
 

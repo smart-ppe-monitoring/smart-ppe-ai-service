@@ -42,6 +42,7 @@ from app import config
 from app.live_api import (
     LIVE_MAX_WEBCAM_INDEX,
     LIVE_SOURCE_MAX_LEN,
+    UPLOAD_META_FILENAME,
     LiveConfigUpdateRequest,
     LiveStartRequest,
     create_common_live_router,
@@ -70,11 +71,13 @@ from app.video.visualizer import draw_detections
 from app.video.scene_cut import SceneCutDetector
 
 BASE_DIR = Path(__file__).resolve().parent
-UPLOAD_DIR = BASE_DIR / "uploads"
+UPLOAD_DIR = (BASE_DIR / "uploads").resolve()
 MODELS_DIR = (BASE_DIR.parent / "models").resolve()
-RESULT_DIR = BASE_DIR / "results"
+RESULT_DIR = (BASE_DIR / "results").resolve()
 UPLOAD_DIR.mkdir(exist_ok=True)
 RESULT_DIR.mkdir(exist_ok=True)
+
+MAX_PENDING_JOBS = 10
 
 VIDEO_EXT = {".mp4", ".mov", ".avi", ".mkv", ".m4v"}
 
@@ -134,8 +137,18 @@ def _cleanup_old_artifacts(
     with JOBS_LOCK:
         active_processing = {
             jid for jid, info in JOBS.items()
-            if isinstance(info, dict) and info.get("status") == "processing"
+            if isinstance(info, dict) and info.get("status") in ("processing", "queued")
         }
+
+    active_live_filenames: set[str] = set()
+    try:
+        for sess in live_engine_manager.iter_sessions():
+            if getattr(sess, "status", None) in ("initializing", "running", "reconnecting"):
+                src = str(getattr(sess, "source", "") or "").strip()
+                if src:
+                    active_live_filenames.add(Path(src).name)
+    except Exception:
+        pass
 
     job_dirs: list[tuple[float, Path]] = []
     if RESULT_DIR.exists():
@@ -153,7 +166,7 @@ def _cleanup_old_artifacts(
     job_dirs.sort(key=lambda item: item[0], reverse=True)
     to_prune: set[Path] = set()
     for idx, (mtime, d_path) in enumerate(job_dirs):
-        if idx >= job_cap or (age_limit_s >= 0 and (now - mtime) > age_limit_s):
+        if idx >= job_cap or (age_limit_s > 0 and (now - mtime) > age_limit_s):
             to_prune.add(d_path)
 
     for d_path in to_prune:
@@ -166,14 +179,16 @@ def _cleanup_old_artifacts(
         for f_entry in UPLOAD_DIR.iterdir():
             if not f_entry.is_file():
                 continue
-            if f_entry.stem in active_processing:
+            if f_entry.name == UPLOAD_META_FILENAME or f_entry.name.startswith("."):
+                continue
+            if f_entry.stem in active_processing or f_entry.name in active_live_filenames:
                 continue
             try:
                 f_mtime = f_entry.stat().st_mtime
             except OSError:
                 continue
             has_kept_job = (RESULT_DIR / f_entry.stem).exists()
-            if (age_limit_s >= 0 and (now - f_mtime) > age_limit_s) or not has_kept_job:
+            if (age_limit_s > 0 and (now - f_mtime) > age_limit_s) or not has_kept_job:
                 try:
                     f_entry.unlink(missing_ok=True)
                     removed_uploads += 1
@@ -400,117 +415,119 @@ def process_video(job_id, video_path, model_path=None):
             writer = cv2.VideoWriter(str(paths["video"]),
                                      cv2.VideoWriter_fourcc(*"mp4v"),
                                      reader.fps, (w, h))
-            prev_ids = set()
-            known_classes = {}  # track_id -> class_name (nhớ từ frame trước để ghi sự kiện "biến mất")
-            confirmation = ViolationConfirmation()
-            dedup = ViolationDeduplicator()
-            cut_detector = SceneCutDetector()
-            with open(paths["log"], "w", encoding="utf-8") as logf:
-                for num, frame in reader:
-                    if cut_detector.check(frame):
-                        detector.reset_tracker()
-                        confirmation.reset()
-                    detections = detector.detect(frame)
-                    associations = associate(detections)
-                    person_states = evaluate_safety(detections, associations, w, h)
-                    t_frame = round((num - 1) / reader.fps, 3)
-                    confirmations = confirmation.update(t_frame, person_states, frame=frame, detections=detections)
-                    violation_events = dedup.filter(confirmations, detections, t_frame)
-                    draw_detections(frame, detections, person_states=person_states)
-                    evidence_results = [save_evidence(frame, detections, ev, paths["dir"] / "evidences")
-                                        for ev in violation_events]
+            try:
+                prev_ids = set()
+                known_classes = {}  # track_id -> class_name (nhớ từ frame trước để ghi sự kiện "biến mất")
+                confirmation = ViolationConfirmation()
+                dedup = ViolationDeduplicator()
+                cut_detector = SceneCutDetector()
+                with open(paths["log"], "w", encoding="utf-8") as logf:
+                    for num, frame in reader:
+                        if cut_detector.check(frame):
+                            detector.reset_tracker()
+                            confirmation.reset()
+                        detections = detector.detect(frame)
+                        associations = associate(detections)
+                        person_states = evaluate_safety(detections, associations, w, h)
+                        t_frame = round((num - 1) / reader.fps, 3)
+                        confirmations = confirmation.update(t_frame, person_states, frame=frame, detections=detections)
+                        violation_events = dedup.filter(confirmations, detections, t_frame)
+                        draw_detections(frame, detections, person_states=person_states)
+                        evidence_results = [save_evidence(frame, detections, ev, paths["dir"] / "evidences")
+                                            for ev in violation_events]
 
-                    ids = {d.track_id for d in detections if d.track_id is not None}
-                    current_classes = {d.track_id: d.class_name for d in detections if d.track_id is not None}
-                    events = [f"{current_classes.get(tid, 'đối tượng')} #{tid} xuất hiện"
-                              for tid in sorted(ids - prev_ids)]
-                    events += [f"{known_classes.get(tid, 'đối tượng')} #{tid} biến mất"
-                               for tid in sorted(prev_ids - ids)]
-                    known_classes.update(current_classes)
-                    prev_ids = ids
+                        ids = {d.track_id for d in detections if d.track_id is not None}
+                        current_classes = {d.track_id: d.class_name for d in detections if d.track_id is not None}
+                        events = [f"{current_classes.get(tid, 'đối tượng')} #{tid} xuất hiện"
+                                  for tid in sorted(ids - prev_ids)]
+                        events += [f"{known_classes.get(tid, 'đối tượng')} #{tid} biến mất"
+                                   for tid in sorted(prev_ids - ids)]
+                        known_classes.update(current_classes)
+                        prev_ids = ids
 
-                    counts = {"person": 0, "helmet": 0, "safety_vest": 0}
-                    for d in detections:
-                        counts[d.class_name] = counts.get(d.class_name, 0) + 1
-                    entry = {
-                        "frame": num,
-                        "t": t_frame,
-                        "detections": [
-                            {
-                                "class_name": d.class_name,
-                                "track_id": d.track_id,
-                                "confidence": round(d.confidence, 3),
-                                "bbox": list(d.bbox),
-                                "w": d.bbox[2] - d.bbox[0],
-                                "h": d.bbox[3] - d.bbox[1],
-                            }
-                            for d in detections
-                        ],
-                        "summary": {**counts, "tracks": len(ids)},
-                        "events": events,
-                        "associations": [
-                            {
-                                "person": a.person_track_id,
-                                "helmet": a.helmet_track_id,
-                                "vest": a.vest_track_id,
-                                "status": a.status,
-                            }
-                            for a in associations
-                        ],
-                        "persons": [
-                            {
-                                "track_id": s.person_track_id,
-                                "status": s.status,
-                                "violations": s.violations,
-                                "reason": s.reason,
-                            }
-                            for s in person_states
-                        ],
-                        "confirmations": [
-                            {
-                                "person": c.person_track_id,
-                                "violation_type": c.violation_type,
-                                "start_t": c.start_t,
-                                "confirmed_t": c.confirmed_t,
-                                "duration_s": c.duration_s,
-                            }
-                            for c in confirmations
-                        ],
-                        "violations": [
-                            {
-                                "event_id": ev.event_id,
-                                "camera_id": ev.camera_id,
-                                "person": ev.person_track_id,
-                                "canonical_person": ev.canonical_person_id,
-                                "violation_type": ev.violation_type,
-                                "start_t": ev.start_t,
-                                "confirmed_t": ev.confirmed_t,
-                                "duration_s": ev.duration_s,
-                            }
-                            for ev in violation_events
-                        ],
-                        "evidence": [
-                            {
-                                "event_id": r.event_id,
-                                "status": r.status,
-                                "path": r.path,
-                                "reference_path": getattr(r, "reference_path", ""),
-                                "has_reference": bool(getattr(r, "reference_path", "")),
-                                "error": r.error,
-                            }
-                            for r in evidence_results
-                        ],
-                    }
-                    logf.write(json.dumps(entry, ensure_ascii=False) + "\n")
+                        counts = {"person": 0, "helmet": 0, "safety_vest": 0}
+                        for d in detections:
+                            counts[d.class_name] = counts.get(d.class_name, 0) + 1
+                        entry = {
+                            "frame": num,
+                            "t": t_frame,
+                            "detections": [
+                                {
+                                    "class_name": d.class_name,
+                                    "track_id": d.track_id,
+                                    "confidence": round(d.confidence, 3),
+                                    "bbox": list(d.bbox),
+                                    "w": d.bbox[2] - d.bbox[0],
+                                    "h": d.bbox[3] - d.bbox[1],
+                                }
+                                for d in detections
+                            ],
+                            "summary": {**counts, "tracks": len(ids)},
+                            "events": events,
+                            "associations": [
+                                {
+                                    "person": a.person_track_id,
+                                    "helmet": a.helmet_track_id,
+                                    "vest": a.vest_track_id,
+                                    "status": a.status,
+                                }
+                                for a in associations
+                            ],
+                            "persons": [
+                                {
+                                    "track_id": s.person_track_id,
+                                    "status": s.status,
+                                    "violations": s.violations,
+                                    "reason": s.reason,
+                                }
+                                for s in person_states
+                            ],
+                            "confirmations": [
+                                {
+                                    "person": c.person_track_id,
+                                    "violation_type": c.violation_type,
+                                    "start_t": c.start_t,
+                                    "confirmed_t": c.confirmed_t,
+                                    "duration_s": c.duration_s,
+                                }
+                                for c in confirmations
+                            ],
+                            "violations": [
+                                {
+                                    "event_id": ev.event_id,
+                                    "camera_id": ev.camera_id,
+                                    "person": ev.person_track_id,
+                                    "canonical_person": ev.canonical_person_id,
+                                    "violation_type": ev.violation_type,
+                                    "start_t": ev.start_t,
+                                    "confirmed_t": ev.confirmed_t,
+                                    "duration_s": ev.duration_s,
+                                }
+                                for ev in violation_events
+                            ],
+                            "evidence": [
+                                {
+                                    "event_id": r.event_id,
+                                    "status": r.status,
+                                    "path": r.path,
+                                    "reference_path": getattr(r, "reference_path", ""),
+                                    "has_reference": bool(getattr(r, "reference_path", "")),
+                                    "error": r.error,
+                                }
+                                for r in evidence_results
+                            ],
+                        }
+                        logf.write(json.dumps(entry, ensure_ascii=False) + "\n")
 
-                    writer.write(frame)
+                        writer.write(frame)
 
-                    with JOBS_LOCK:
-                        job["current_frame"] = num
-                        job["progress"] = num / total if total else 0.0
-                    if num % 100 == 0 or num == total:
-                        print(f"  [{job.get('source', job_id)}] Frame {num}/{total} ({(num / total * 100 if total else 0):.1f}%)", flush=True)
-            writer.release()
+                        with JOBS_LOCK:
+                            job["current_frame"] = num
+                            job["progress"] = num / total if total else 0.0
+                        if num % 100 == 0 or num == total:
+                            print(f"  [{job.get('source', job_id)}] Frame {num}/{total} ({(num / total * 100 if total else 0):.1f}%)", flush=True)
+            finally:
+                writer.release()
             _convert_to_h264(paths["video"])
 
         meta = {
@@ -546,7 +563,7 @@ def _is_valid_video_magic(header: bytes) -> bool:
     if header[4:8] in (b"ftyp", b"moov", b"mdat", b"wide", b"skip", b"free"):
         return True
     # QuickTime box lengths with qt brand at offset 4
-    if header[:4] in (b"\x00\x00\x00\x14", b"\x00\x00\x00\x20"):
+    if header[:4] in (b"\x00\x00\x00\x14", b"\x00\x00\x00\x20") and header[4:8] in (b"ftyp", b"qt  "):
         return True
     # AVI (RIFF ... AVI  / AVIX)
     if header[:4] == b"RIFF" and header[8:12] in (b"AVI ", b"AVIX"):
@@ -611,8 +628,15 @@ def start(job_id: str, model: str = None):
         model = str(model_cand)
     job = _get_job(job_id)
     with JOBS_LOCK:
-        if job.get("status") == "processing":
-            return {"status": "processing"}
+        if job.get("status") in ("processing", "queued"):
+            return {"status": job.get("status")}
+        pending = sum(
+            1
+            for info in JOBS.values()
+            if isinstance(info, dict) and info.get("status") in ("processing", "queued")
+        )
+        if pending >= MAX_PENDING_JOBS:
+            raise HTTPException(429, f"Hàng đợi xử lý đã đạt giới hạn tối đa ({MAX_PENDING_JOBS} job)")
         job["status"] = "processing"
     src = next(UPLOAD_DIR.glob(f"{job_id}.*"), None)
     if src is None:
@@ -706,6 +730,33 @@ def _resolve_live_source(raw: str):
 async def list_models():
     """SEC-14 compatibility wrapper delegating to shared async model scanner."""
     return await asyncio.to_thread(scan_models_from_disk, MODELS_DIR)
+
+
+@app.get("/api/health", tags=["Health"], summary="Healthcheck của AI Sandbox Test-UI")
+def sandbox_health():
+    sessions = live_engine_manager.list_sessions()
+    active = sum(1 for s in sessions if s.get("status") not in ("stopped", "error"))
+    return {
+        "status": "ok",
+        "service": "smart-ppe-ai-sandbox",
+        "mode": "sandbox",
+        "offline_jobs_supported": True,
+        "active_sessions": active,
+        "max_sessions": live_engine_manager.get_max_sessions(),
+    }
+
+
+@app.get("/api/live/config", tags=["Live Stream AI Engine"], summary="Xem cấu hình AI Sandbox Test-UI")
+def sandbox_live_config():
+    sessions = live_engine_manager.list_sessions()
+    active = sum(1 for s in sessions if s.get("status") not in ("stopped", "error"))
+    return {
+        "max_sessions": live_engine_manager.get_max_sessions(),
+        "active_sessions": active,
+        "dispatch_enabled": LIVE_DISPATCH_ENABLED,
+        "auto_sync_enabled": False,
+        "offline_jobs_supported": True,
+    }
 
 
 @app.post("/api/live/start", tags=["Live Stream AI Engine"], summary="Khởi chạy phiên quét trực tiếp (Live Stream AI)")

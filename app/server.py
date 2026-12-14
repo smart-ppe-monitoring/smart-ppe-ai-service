@@ -253,6 +253,7 @@ def get_live_runtime_config(
         "dispatch_enabled": LIVE_DISPATCH_ENABLED,
         "auto_sync_enabled": config.AI_AUTO_SYNC_ENABLED,
         "sync_interval_s": config.AI_CAMERA_SYNC_INTERVAL_S,
+        "offline_jobs_supported": False,
         "sync": sync_status,
     }
 
@@ -275,7 +276,8 @@ async def patch_live_runtime_config(
 
 
 def _list_accessible_sessions(auth: AuthContext) -> list[dict]:
-    sessions = live_engine_manager.list_sessions()
+    should_redact = not (auth.is_internal or auth.is_admin)
+    sessions = live_engine_manager.list_sessions(redact_model_path=should_redact)
     if auth.is_internal or auth.is_admin or auth.site_ids is None:
         return sessions
     filtered = []
@@ -293,7 +295,6 @@ async def trigger_live_sync(
 ):
     model_sync = None
     pre_max_sessions = None
-    pre_reload_sessions = None
     if req is not None and (
         req.trigger == EVENT_AI_MODEL_DEPLOYED or req.versionId or req.modelPath
     ):
@@ -307,7 +308,6 @@ async def trigger_live_sync(
                 "Không đủ quyền đồng bộ phiên bản mô hình AI toàn hệ thống (yêu cầu PPE_MODEL_MANAGE hoặc ADMIN)",
             )
         pre_max_sessions = live_engine_manager.get_max_sessions()
-        pre_reload_sessions = _list_accessible_sessions(auth)
         model_sync = await asyncio.to_thread(
             camera_sync_manager.apply_deployed_model_sync,
             version_id=req.versionId,
@@ -320,12 +320,17 @@ async def trigger_live_sync(
 
     if model_sync and model_sync.get("reloaded_sessions", 0) > 0:
         status = camera_sync_manager.get_status(max_sessions_override=pre_max_sessions)
-        sessions = pre_reload_sessions if pre_reload_sessions is not None else []
+        sessions = _list_accessible_sessions(auth)
     else:
         status = await asyncio.to_thread(camera_sync_manager.sync_once)
         sessions = _list_accessible_sessions(auth)
+    top_status = (
+        "reloading"
+        if (model_sync and model_sync.get("status") == "reloading")
+        else "synced"
+    )
     return {
-        "status": "synced",
+        "status": top_status,
         **_sanitize_sync_status_for_auth(status, auth),
         "model_sync": model_sync,
         "sessions": sessions,
