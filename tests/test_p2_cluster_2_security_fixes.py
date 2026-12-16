@@ -40,7 +40,7 @@ def test_sec_23_ffmpeg_subprocess_timeout(tmp_path):
     fake_video = tmp_path / "test_video.mp4"
     fake_video.write_bytes(b"dummy video data")
 
-    with patch("subprocess.run") as mock_run:
+    with patch("shutil.which", return_value="/usr/bin/ffmpeg"), patch("subprocess.run") as mock_run:
         # Simulate FFmpeg hanging and raising TimeoutExpired
         mock_run.side_effect = subprocess.TimeoutExpired(cmd=["ffmpeg"], timeout=120)
 
@@ -62,7 +62,7 @@ def test_sec_23_windows_file_lock_collision_retry(tmp_path):
     tmp_h264.write_bytes(b"converted data")
 
     # Mock subprocess.run to succeed and create tmp_h264
-    with patch("subprocess.run") as mock_run:
+    with patch("shutil.which", return_value="/usr/bin/ffmpeg"), patch("subprocess.run") as mock_run:
         mock_run.return_value = MagicMock(returncode=0)
 
         # Mock Path.replace to raise PermissionError twice, then succeed on 3rd attempt
@@ -72,7 +72,7 @@ def test_sec_23_windows_file_lock_collision_retry(tmp_path):
         def mock_replace(self, target):
             nonlocal call_count
             call_count += 1
-            if call_count < 3 and os.name == "nt":
+            if call_count < 3:
                 raise PermissionError(13, "Permission denied (file locked)")
             return original_replace(self, target)
 
@@ -80,7 +80,8 @@ def test_sec_23_windows_file_lock_collision_retry(tmp_path):
             with patch("time.sleep") as mock_sleep:
                 test_ui_server._convert_to_h264(fake_video)
                 # Verify retry occurred
-                assert call_count >= 1
+                assert call_count == 3
+                assert mock_sleep.call_count == 2
 
 
 # ==============================================================================
