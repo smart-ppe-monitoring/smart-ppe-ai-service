@@ -1,0 +1,101 @@
+name: CI/CD
+
+on:
+  push:
+    branches: [develop]
+  pull_request:
+    branches: [develop, main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-cd-ai-service-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ci:
+    name: Syntax, Typecheck (mypy) & Pytest
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - name: Install OpenCV system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libglib2.0-0
+      - name: Install CPU PyTorch and Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install --index-url https://download.pytorch.org/whl/cpu torch torchvision
+          pip install -r requirements-dev.txt mypy
+      - name: Compile check
+        run: python -m compileall -q app test-ui
+      - name: Typecheck (mypy)
+        run: python -m mypy app --ignore-missing-imports
+      - name: Run pytest
+        run: python -m pytest -q
+
+  deploy:
+    name: Deploy AI Service to Azure VM
+    needs: ci
+    if: (github.event_name == 'push' && github.ref == 'refs/heads/develop') || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    concurrency:
+      group: deploy-prod-ai-service
+      cancel-in-progress: false
+    steps:
+      - name: Validate Organization Secrets
+        env:
+          AZURE_VM_HOST: ${{ secrets.AZURE_VM_HOST }}
+          AZURE_VM_USER: ${{ secrets.AZURE_VM_USER }}
+          AZURE_VM_SSH_KEY: ${{ secrets.AZURE_VM_SSH_KEY }}
+        run: |
+          missing=0
+          for var in AZURE_VM_HOST AZURE_VM_USER AZURE_VM_SSH_KEY; do
+            if [ -z "${!var:-}" ]; then
+              echo "::error::Missing Organization Secret '${var}' in smart-ppe-monitoring."
+              missing=1
+            fi
+          done
+          if [ "${missing}" -ne 0 ]; then exit 1; fi
+
+      - name: Deploy ai-service via SSH
+        env:
+          AZURE_VM_HOST: ${{ secrets.AZURE_VM_HOST }}
+          AZURE_VM_USER: ${{ secrets.AZURE_VM_USER }}
+          AZURE_VM_SSH_KEY: ${{ secrets.AZURE_VM_SSH_KEY }}
+          AZURE_VM_SSH_KNOWN_HOSTS: ${{ secrets.AZURE_VM_SSH_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          trap 'rm -f ~/.ssh/deploy_key' EXIT
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          printf '%s\n' "${AZURE_VM_SSH_KEY}" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          if [ -n "${AZURE_VM_SSH_KNOWN_HOSTS:-}" ]; then
+            printf '%s\n' "${AZURE_VM_SSH_KNOWN_HOSTS}" > ~/.ssh/known_hosts
+          else
+            ssh-keyscan -T 10 -t ed25519,rsa "${AZURE_VM_HOST}" > ~/.ssh/known_hosts
+          fi
+          chmod 644 ~/.ssh/known_hosts
+          ssh -i ~/.ssh/deploy_key \
+            -o BatchMode=yes \
+            -o StrictHostKeyChecking=yes \
+            -o ConnectTimeout=15 \
+            -o ServerAliveInterval=30 \
+            -o ServerAliveCountMax=40 \
+            "${AZURE_VM_USER}@${AZURE_VM_HOST}" \
+            "bash ~/smart-ppe/smart-ppe-infra/scripts/deploy-service.sh ai-service"
+
+      - name: Clean up SSH key
+        if: always()
+        run: rm -f ~/.ssh/deploy_key
