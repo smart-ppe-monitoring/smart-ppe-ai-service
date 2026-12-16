@@ -40,6 +40,8 @@ jobs:
         run: python -m compileall -q app test-ui
       - name: Typecheck (mypy)
         run: python -m mypy app --ignore-missing-imports
+      - name: Create placeholder model file for path-resolution tests
+        run: printf 'ci-placeholder' > models/yolo11s_joint_phase3.pt
       - name: Run pytest
         run: python -m pytest -q
 
