@@ -213,12 +213,13 @@ def validate_stream_url_safety(
     if scheme not in ("rtsp", "rtsps", "http", "https") or not host:
         raise ValueError("Scheme hoặc host nguồn video không hợp lệ")
 
+    is_rtsp = scheme in ("rtsp", "rtsps")
     if _is_blocked_stream_host(
         host,
-        allowed_rtsp_hosts=allowed_rtsp_hosts,
-        allowed_rtsp_cidrs=allowed_rtsp_cidrs,
+        allowed_rtsp_hosts=allowed_rtsp_hosts if is_rtsp else None,
+        allowed_rtsp_cidrs=allowed_rtsp_cidrs if is_rtsp else None,
         trusted_internal_media=trusted_internal_media,
-        allow_lan_camera=scheme in ("rtsp", "rtsps"),
+        allow_lan_camera=is_rtsp,
     ):
         raise ValueError("Host nguồn video bị chặn theo chính sách chống SSRF")
 
@@ -247,8 +248,8 @@ def resolve_safe_http_stream_redirects(
                 raise ValueError("URL nguồn video HTTP(S) không hợp lệ")
             if _is_blocked_stream_host(
                 host,
-                allowed_rtsp_hosts=allowed_rtsp_hosts,
-                allowed_rtsp_cidrs=allowed_rtsp_cidrs,
+                allowed_rtsp_hosts=None,
+                allowed_rtsp_cidrs=None,
                 trusted_internal_media=trusted_internal_media,
             ):
                 raise ValueError("Host nguồn video bị chặn theo chính sách chống SSRF")

@@ -17,6 +17,7 @@ from urllib.parse import urlparse
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+from starlette.background import BackgroundTask
 
 from app import config
 from app.auth import (
@@ -140,14 +141,16 @@ def resolve_live_source(
         allowed_schemes.update({"http", "https"})
 
     if parsed and parsed.scheme.lower() in allowed_schemes and parsed.hostname:
+        scheme_lower = parsed.scheme.lower()
+        is_rtsp = scheme_lower in LIVE_ALLOWED_STREAM_SCHEMES
         host_norm = parsed.hostname.strip().lower().rstrip(".")
-        if parsed.scheme.lower() in LIVE_ALLOWED_STREAM_SCHEMES and allowed_rtsp_hosts:
+        if is_rtsp and allowed_rtsp_hosts:
             if host_norm not in allowed_rtsp_hosts:
                 raise HTTPException(400, "Host RTSP không nằm trong danh sách cho phép")
         if _is_blocked_stream_host(
             host_norm,
-            allowed_rtsp_hosts=allowed_rtsp_hosts,
-            allowed_rtsp_cidrs=list(getattr(config, "LIVE_ALLOWED_RTSP_CIDRS", []) or []),
+            allowed_rtsp_hosts=allowed_rtsp_hosts if is_rtsp else None,
+            allowed_rtsp_cidrs=list(getattr(config, "LIVE_ALLOWED_RTSP_CIDRS", []) or []) if is_rtsp else None,
         ):
             raise HTTPException(400, "Host nguồn video bị chặn theo chính sách chống SSRF")
         return src
@@ -251,11 +254,13 @@ def can_access_uploaded_file(
     filename: str,
     upload_dir: Path,
     auth: Optional[AuthContext],
+    *,
+    meta_map: Optional[dict[str, dict[str, Any]]] = None,
 ) -> bool:
     if auth is None or auth.is_internal or auth.is_admin or auth.site_ids is None:
         return True
-    meta_map = load_upload_metadata(upload_dir)
-    entry = meta_map.get(filename)
+    resolved_meta = meta_map if meta_map is not None else load_upload_metadata(upload_dir)
+    entry = resolved_meta.get(filename)
     if not isinstance(entry, dict):
         # Legacy upload chưa có metadata -> chỉ ADMIN/INTERNAL được thấy
         return False
@@ -469,10 +474,16 @@ def create_common_live_router(
     async def list_live_videos(auth: Optional[AuthContext] = Depends(video_list_read_dep)):
         items = await asyncio.to_thread(scan_uploaded_videos, upload_dir)
         if enforce_auth and auth is not None:
+            meta_map = await asyncio.to_thread(load_upload_metadata, upload_dir)
             return [
                 item
                 for item in items
-                if can_access_uploaded_file(str(item.get("filename") or ""), upload_dir, auth)
+                if can_access_uploaded_file(
+                    str(item.get("filename") or ""),
+                    upload_dir,
+                    auth,
+                    meta_map=meta_map,
+                )
             ]
         return items
 
@@ -493,13 +504,26 @@ def create_common_live_router(
                 f"Camera {camera_id} đã đạt giới hạn {max_viewers} người xem đồng thời",
             )
         token_exp = getattr(auth, "token_exp", None) if auth is not None else None
+        release_lock = threading.Lock()
+        released = False
+
+        def release_once() -> None:
+            nonlocal released
+            with release_lock:
+                if released:
+                    return
+                released = True
+            session.release_viewer()
+
         return StreamingResponse(
             session.generate_mjpeg_async(
                 request=request,
                 token_exp=token_exp,
                 slot_acquired=True,
+                on_release=release_once,
             ),
             media_type="multipart/x-mixed-replace; boundary=frame",
+            background=BackgroundTask(release_once),
         )
 
     @router.get("/api/live/{camera_id}/stats", tags=["Live Stream AI Engine"], summary="Lấy số liệu thời gian thực")
@@ -538,6 +562,14 @@ def create_common_live_router(
         ):
             active_config["model_path"] = Path(str(active_config["model_path"])).name
 
+        stats_snapshot = (
+            session.get_stats_snapshot()
+            if callable(getattr(session, "get_stats_snapshot", None))
+            else {
+                "metrics": getattr(session, "metrics", {}),
+                "recent_violations": getattr(session, "recent_violations", []),
+            }
+        )
         return {
             "camera_id": session.camera_id,
             "camera_uuid": session.camera_uuid,
@@ -554,9 +586,9 @@ def create_common_live_router(
             "reconnect_count": session.reconnect_count,
             "active_viewers": getattr(session, "active_viewers", 0),
             "error": session.error_message,
-            "metrics": session.metrics,
+            "metrics": stats_snapshot["metrics"],
             "active_config": active_config,
-            "recent_violations": session.recent_violations,
+            "recent_violations": stats_snapshot["recent_violations"],
         }
 
     @router.patch("/api/live/{camera_id}/config", tags=["Live Stream AI Engine"], summary="Cập nhật cấu hình nóng")

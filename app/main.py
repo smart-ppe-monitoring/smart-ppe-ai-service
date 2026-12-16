@@ -30,6 +30,7 @@ from app.constants import (
     VIOLATION_NO_HELMET,
     VIOLATION_NO_VEST,
     VIOLATION_RESTRICTED_AREA,
+    SEVERITY_CRITICAL,
     SEVERITY_HIGH,
     SEVERITY_MEDIUM,
 )
@@ -100,7 +101,12 @@ def _build_violation_event(
 ) -> ViolationEvent:
     """Build a Contract 2.1.0-PPE-STABLE compliant ViolationEvent."""
     v_type = _map_violation_type(ev.violation_type)
-    severity = SEVERITY_HIGH if v_type in (VIOLATION_NO_HELMET, VIOLATION_RESTRICTED_AREA) else SEVERITY_MEDIUM
+    if v_type == VIOLATION_RESTRICTED_AREA:
+        severity = SEVERITY_CRITICAL
+    elif v_type == VIOLATION_NO_HELMET:
+        severity = SEVERITY_HIGH
+    else:
+        severity = SEVERITY_MEDIUM
     if v_type == VIOLATION_NO_HELMET:
         desc = "Không đội mũ bảo hộ lao động"
     elif v_type == VIOLATION_NO_VEST:
@@ -228,7 +234,7 @@ def mask_credentials(url: Optional[str]) -> str:
     """Mask user credentials in RTSP, HTTP, or other URLs to prevent credential leakage in logs."""
     if not url or not isinstance(url, str):
         return str(url) if url is not None else ""
-    return re.sub(r"://([^:@\s]+):(.+)@([^/@\s]+)", r"://\1:***@\3", url)
+    return re.sub(r"://([^:@/\s]+):([^/\s]+)@([^/@\s]+)", r"://\1:***@\3", url)
 
 
 def run_pipeline(
@@ -239,6 +245,7 @@ def run_pipeline(
     rules: Optional[SafetyRulesConfig] = None,
     enable_scene_cut: Optional[bool] = None,
     roi_polygons: Optional[list] = None,
+    site_id: Optional[str] = None,
 ) -> int:
     """Run the video intelligence pipeline for a single source stream/file."""
     actual_source = source or config.DEFAULT_SOURCE
@@ -295,7 +302,7 @@ def run_pipeline(
             VIOLATION_RESTRICTED_AREA: helmet_confirmation_duration,
         },
     )
-    dedup = ViolationDeduplicator(cooldown_s=cooldown_duration)
+    dedup = ViolationDeduplicator(camera_id=camera_id, cooldown_s=cooldown_duration)
 
     # SEC-30: Scene cut detection resets tracking & confirmation states.
     # On live RTSP streams, lighting fluctuations (welding flash, headlights, exposure adjust)
@@ -306,6 +313,7 @@ def run_pipeline(
     cut_detector = SceneCutDetector() if enable_scene_cut else None
 
     last_flush_t = time.time()
+    stream_start_mono: Optional[float] = None
 
     register_signal_handlers()
     try:
@@ -346,11 +354,20 @@ def run_pipeline(
                     enable_restricted_area=enable_restricted,
                 )
 
-                t_frame = (num - 1) / (reader.fps if reader.fps > 0 else 25.0)
+                if reader.is_stream:
+                    if stream_start_mono is None:
+                        stream_start_mono = time.monotonic()
+                    t_frame = round(max(0.0, time.monotonic() - stream_start_mono), 3)
+                else:
+                    t_frame = (num - 1) / (reader.fps if reader.fps > 0 else 25.0)
                 confirmed = confirmation.update(t_frame, person_states, frame=frame, detections=detections)
 
                 # Draw visual bboxes on output frame
                 draw_detections(frame, detections, person_states=person_states, roi_polygons=pixel_roi)
+
+                effective_site = (site_id or config.SITE_CODE).strip() or config.SITE_CODE
+                is_site_uuid = bool(re.match(r"^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$", effective_site, re.IGNORECASE))
+                is_cam_uuid = bool(re.match(r"^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$", ev_cam := camera_id, re.IGNORECASE))
 
                 # Filter duplicates and produce final violations
                 for ev in dedup.filter(confirmed, detections, t_frame):
@@ -372,7 +389,7 @@ def run_pipeline(
                                 img_bytes = f.read()
                             snapshot_url = upload_snapshot(
                                 image_bytes=img_bytes,
-                                site_code=config.SITE_CODE,
+                                site_code=effective_site,
                                 camera_code=ev.camera_id,
                                 track_id=ev.person_track_id,
                                 suffix=ev.event_id,
@@ -395,7 +412,7 @@ def run_pipeline(
                             # SEC-27: Pass suffix='ref' to avoid S3 key collision and overwrite of violation snapshot
                             reference_snapshot_url = upload_snapshot(
                                 image_bytes=ref_bytes,
-                                site_code=config.SITE_CODE,
+                                site_code=effective_site,
                                 camera_code=ev.camera_id,
                                 track_id=ev.person_track_id,
                                 suffix=f"{ev.event_id}_ref",
@@ -412,11 +429,11 @@ def run_pipeline(
                     edge_base = os.getenv("EDGE_GATEWAY_URL", f"{config.BACKEND_BASE_URL}/evidences").rstrip("/")
                     if not snapshot_url or not (str(snapshot_url).startswith("http://") or str(snapshot_url).startswith("https://")):
                         evidence_file = Path(evidence_res.path).name if evidence_res.path else f"{ev.event_id}.jpg"
-                        snapshot_url = f"{edge_base}/{config.SITE_CODE}/{ev.camera_id}/{evidence_file}"
+                        snapshot_url = f"{edge_base}/{effective_site}/{ev.camera_id}/{evidence_file}"
 
                     if evidence_res.reference_path and (not reference_snapshot_url or not (str(reference_snapshot_url).startswith("http://") or str(reference_snapshot_url).startswith("https://"))):
                         ref_file = Path(evidence_res.reference_path).name
-                        reference_snapshot_url = f"{edge_base}/{config.SITE_CODE}/{ev.camera_id}/{ref_file}"
+                        reference_snapshot_url = f"{edge_base}/{effective_site}/{ev.camera_id}/{ref_file}"
 
                     # 3. Build contract-compliant event
                     model_name = Path(config.YOLO_MODEL_PATH).name
@@ -428,6 +445,10 @@ def run_pipeline(
                         reference_snapshot_url=reference_snapshot_url,
                         all_detections=detections,
                         model_name=model_name,
+                        event_id=ev.event_id,
+                        site_id=effective_site if is_site_uuid else None,
+                        camera_id=ev_cam if is_cam_uuid else None,
+                        site_code=None if is_site_uuid else effective_site,
                         cooldown_s=cooldown_duration,
                     )
 
@@ -467,15 +488,11 @@ def run_pipeline(
         if writer:
             writer.release()
             logger.info("Saved annotated video to %s (%d frames)", out_path, n_frames)
-        flush_producer(timeout=2.0)
+        flush_producer(timeout=2.0, stop_poll_thread=True)
         try:
             flush_offline_buffer(sync=True)
         except Exception:
             pass
-
-    # Ensure all buffered Kafka events and offline records are flushed
-    flush_producer()
-    flush_offline_buffer(sync=True)
 
     return 0
 
@@ -509,6 +526,7 @@ async def async_main():
         show_every=args.show_every,
         rules=rules,
         enable_scene_cut=args.enable_scene_cut,
+        site_id=args.site_id,
     )
 
 

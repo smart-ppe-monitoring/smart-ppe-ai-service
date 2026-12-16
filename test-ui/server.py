@@ -46,6 +46,8 @@ from app.live_api import (
     LiveConfigUpdateRequest,
     LiveStartRequest,
     create_common_live_router,
+    is_valid_video_magic,
+    load_upload_metadata,
     resolve_live_source,
     resolve_model_path,
     scan_models_from_disk,
@@ -176,6 +178,7 @@ def _cleanup_old_artifacts(
             JOBS.pop(d_path.name, None)
 
     if UPLOAD_DIR.exists():
+        live_meta_map = load_upload_metadata(UPLOAD_DIR)
         for f_entry in UPLOAD_DIR.iterdir():
             if not f_entry.is_file():
                 continue
@@ -188,7 +191,9 @@ def _cleanup_old_artifacts(
             except OSError:
                 continue
             has_kept_job = (RESULT_DIR / f_entry.stem).exists()
-            if (age_limit_s > 0 and (now - f_mtime) > age_limit_s) or not has_kept_job:
+            is_live_tracked = f_entry.name in live_meta_map
+            expired = age_limit_s > 0 and (now - f_mtime) > age_limit_s
+            if expired or (not has_kept_job and not is_live_tracked):
                 try:
                     f_entry.unlink(missing_ok=True)
                     removed_uploads += 1
@@ -210,7 +215,7 @@ async def lifespan(app: FastAPI):
         target = str(rec_model) if rec_model.exists() else config.YOLO_MODEL_PATH
         threading.Thread(target=preload_detector, args=(target,), daemon=True, name="model-prewarm").start()
     yield
-    live_engine_manager.stop_all()
+    await asyncio.to_thread(live_engine_manager.stop_all)
     JOB_EXECUTOR.shutdown(wait=False)
 
 
@@ -426,6 +431,7 @@ def process_video(job_id, video_path, model_path=None):
                         if cut_detector.check(frame):
                             detector.reset_tracker()
                             confirmation.reset()
+                            dedup.on_tracker_reset()
                         detections = detector.detect(frame)
                         associations = associate(detections)
                         person_states = evaluate_safety(detections, associations, w, h)
@@ -554,24 +560,7 @@ def process_video(job_id, video_path, model_path=None):
 MAX_UPLOAD_SIZE_BYTES = 500 * 1024 * 1024  # 500 MB limit to prevent Memory Exhaustion DoS
 CHUNK_SIZE_BYTES = 1024 * 1024  # 1 MB chunks streaming
 
-
-def _is_valid_video_magic(header: bytes) -> bool:
-    """Validate initial header bytes against known video container signatures (MP4, MOV, AVI, MKV)."""
-    if len(header) < 12:
-        return False
-    # MP4 / M4V / MOV (ISOBMFF / QuickTime boxes: ftyp, moov, mdat, wide, skip, free)
-    if header[4:8] in (b"ftyp", b"moov", b"mdat", b"wide", b"skip", b"free"):
-        return True
-    # QuickTime box lengths with qt brand at offset 4
-    if header[:4] in (b"\x00\x00\x00\x14", b"\x00\x00\x00\x20") and header[4:8] in (b"ftyp", b"qt  "):
-        return True
-    # AVI (RIFF ... AVI  / AVIX)
-    if header[:4] == b"RIFF" and header[8:12] in (b"AVI ", b"AVIX"):
-        return True
-    # Matroska MKV / WebM (EBML header \x1a\x45\xdf\xa3)
-    if header[:4] == b"\x1a\x45\xdf\xa3":
-        return True
-    return False
+_is_valid_video_magic = is_valid_video_magic
 
 
 @app.post("/api/upload", tags=["Offline Video Processing"], summary="Tải video lên máy chủ")

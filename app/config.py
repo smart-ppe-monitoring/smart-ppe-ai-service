@@ -134,6 +134,13 @@ AUTH_JWKS_URL: str = os.getenv(
 )
 JWT_JWKS_CACHE_TTL_S: int = max(30, int(os.getenv("JWT_JWKS_CACHE_TTL_S", "300")))
 
+# ─── Redis (Token Revocation Sync) ───────────────────────────────────────────
+REDIS_URL: str = os.getenv("REDIS_URL", "").strip()
+REDIS_HOST: str = os.getenv("REDIS_HOST", "localhost").strip() or "localhost"
+REDIS_PORT: int = max(1, int(os.getenv("REDIS_PORT", "6379")))
+REDIS_PASSWORD: str = os.getenv("REDIS_PASSWORD", "")
+REDIS_ENABLED: bool = os.getenv("REDIS_ENABLED", "false").strip().lower() in ("1", "true", "yes")
+
 # ─── 24/7 Live Camera Sync & Dynamic Limits ─────────────────────────────────
 LIVE_MAX_SESSIONS_DEFAULT: int = max(1, int(os.getenv("LIVE_MAX_SESSIONS", "16")))
 AI_AUTO_SYNC_ENABLED: bool = os.getenv("AI_AUTO_SYNC_ENABLED", "true").strip().lower() in ("1", "true", "yes")

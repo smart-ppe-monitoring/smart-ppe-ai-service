@@ -166,6 +166,23 @@ def preload_detector(model_path: Optional[str] = None) -> None:
         logger.debug("Model preload skipped for %s: %s", target_model, e)
 
 
+def evict_unused_detectors(keep_model_path: Optional[str] = None) -> int:
+    """Giải phóng các Detector đang rảnh trong pool không khớp keep_model_path sau hot-reload."""
+    keep_norm = _normalize_model_path(keep_model_path) if keep_model_path else ""
+    removed = 0
+    with _DETECTOR_POOL_LOCK:
+        kept: List[Tuple[str, Any, threading.Lock]] = []
+        for entry_key, det, use_lock in _DETECTOR_POOL:
+            same_model = bool(keep_norm and _normalize_model_path(entry_key) == keep_norm)
+            if not same_model and use_lock.acquire(blocking=False):
+                use_lock.release()
+                removed += 1
+                continue
+            kept.append((entry_key, det, use_lock))
+        _DETECTOR_POOL[:] = kept
+    return removed
+
+
 def _make_splash_jpeg(title: str, subtitle: str = "") -> Optional[bytes]:
     """Tạo frame chờ (splash screen) tức thì để trình duyệt không hiển thị khung đen khi đang mở nguồn."""
     canvas = np.full((360, 640, 3), (22, 27, 34), dtype=np.uint8)
@@ -367,6 +384,7 @@ class LiveStreamSession:
         self._ai_lock = threading.Lock()
         self._ai_cond = threading.Condition(self._ai_lock)
         self._pending_ai_item: Optional[Tuple[int, np.ndarray, float]] = None
+        self._pending_ai_reset: bool = False
         self._ai_done = False
 
         # Bộ ổn định track_id qua các nhịp sampling AI để tránh đứt chuỗi xác nhận vi phạm
@@ -414,6 +432,7 @@ class LiveStreamSession:
 
         # Thread pool riêng phục vụ lưu & upload bằng chứng không làm nghẽn video
         self._evidence_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix=f"ev-{self.camera_id}")
+        self._evidence_semaphore = threading.BoundedSemaphore(16)
 
     def update_config(
         self,
@@ -489,6 +508,18 @@ class LiveStreamSession:
                 "enable_no_vest": self.enable_no_vest,
                 "enable_restricted_area": self.enable_restricted_area,
                 "enable_scene_cut": self.enable_scene_cut,
+            }
+
+    def get_stats_snapshot(self) -> Dict[str, Any]:
+        """Trả về bản sao nông (thread-safe) của metrics & recent_violations."""
+        with self._lock:
+            metrics_copy = dict(self.metrics)
+            raw_counts = metrics_copy.get("counts")
+            if isinstance(raw_counts, dict):
+                metrics_copy["counts"] = dict(raw_counts)
+            return {
+                "metrics": metrics_copy,
+                "recent_violations": [dict(v) for v in self.recent_violations],
             }
 
     def acquire_viewer(self, max_viewers: Optional[int] = None) -> bool:
@@ -844,6 +875,15 @@ class LiveStreamSession:
         except Exception as e:
             logger.error("[%s] Error in background evidence dispatch: %s", self.camera_id, mask_source(str(e)))
 
+    def _run_evidence_task(self, *args, **kwargs) -> None:
+        try:
+            self._dispatch_evidence_async(*args, **kwargs)
+        finally:
+            try:
+                self._evidence_semaphore.release()
+            except ValueError:
+                pass
+
     def _record_violation(
         self,
         ev: DedupEvent,
@@ -1017,13 +1057,22 @@ class LiveStreamSession:
 
         # Kích hoạt xử lý bằng chứng vi phạm (Before/After) bất đồng bộ nếu có vi phạm mới
         for ev in deduped_violations:
+            if not self._evidence_semaphore.acquire(blocking=False):
+                logger.warning("[%s] Evidence dispatch queue full; dropping snapshot for track #%s", self.camera_id, ev.person_track_id)
+                continue
             frame_snap = frame.copy()
             dets_snap = list(detections)
             states_snap = list(person_states)
-            self._evidence_executor.submit(
-                self._dispatch_evidence_async,
-                frame_snap, dets_snap, ev, frame_w, frame_h, states_snap, frame_num, cooldown_snap,
-            )
+            try:
+                self._evidence_executor.submit(
+                    self._run_evidence_task,
+                    frame_snap, dets_snap, ev, frame_w, frame_h, states_snap, frame_num, cooldown_snap,
+                )
+            except Exception:
+                try:
+                    self._evidence_semaphore.release()
+                except ValueError:
+                    pass
 
     def drain_telemetry_batch(
         self,
@@ -1140,15 +1189,29 @@ class LiveStreamSession:
                     not self._stop_requested.is_set()
                     and not self._ai_done
                     and self._pending_ai_item is None
+                    and not self._pending_ai_reset
                 ):
                     self._ai_cond.wait(timeout=0.1)
 
                 if self._stop_requested.is_set():
                     break
+                do_reset = self._pending_ai_reset
+                self._pending_ai_reset = False
                 item = self._pending_ai_item
                 self._pending_ai_item = None
                 if item is None and self._ai_done:
                     break
+
+            if do_reset:
+                try:
+                    detector.reset_tracker()
+                except Exception:
+                    pass
+                confirmation.reset()
+                dedup.on_tracker_reset()
+                self._track_alias.clear()
+                self._track_last_bbox.clear()
+                self._track_last_seen.clear()
 
             if item is not None:
                 f_num, f_img, t_s = item
@@ -1253,11 +1316,14 @@ class LiveStreamSession:
 
         try:
             while not self._stop_requested.is_set() and not self._closed.is_set():
+                with self._lock:
+                    current_source = self.source
+                    trusted_media = self.trusted_internal_media
                 try:
-                    if self.trusted_internal_media:
-                        reader = VideoReader(self.source, trusted_internal_media=True)
+                    if trusted_media:
+                        reader = VideoReader(current_source, trusted_internal_media=True)
                     else:
-                        reader = VideoReader(self.source)
+                        reader = VideoReader(current_source)
                 except VideoSourceError as e:
                     masked_err = mask_source(str(e))
                     self.error_message = masked_err
@@ -1344,18 +1410,28 @@ class LiveStreamSession:
                             last_frame_tick = time.perf_counter()
 
                             is_cut = False
+                            if self.enable_scene_cut and cut_detector is None:
+                                cut_detector = SceneCutDetector()
+                            elif not self.enable_scene_cut and cut_detector is not None:
+                                cut_detector = None
                             if cut_detector is not None and cut_detector.check(frame):
                                 is_cut = True
                                 logger.info("[%s] Scene cut detected at frame %d, resetting tracker & confirmation", self.camera_id, frame_num)
-                                try:
-                                    detector.reset_tracker()
-                                except Exception:
-                                    pass
-                                confirmation.reset()
-                                dedup.on_tracker_reset()
-                                self._track_alias.clear()
-                                self._track_last_bbox.clear()
-                                self._track_last_seen.clear()
+                                if run_ai_inline:
+                                    try:
+                                        detector.reset_tracker()
+                                    except Exception:
+                                        pass
+                                    confirmation.reset()
+                                    dedup.on_tracker_reset()
+                                    self._track_alias.clear()
+                                    self._track_last_bbox.clear()
+                                    self._track_last_seen.clear()
+                                else:
+                                    with self._ai_lock:
+                                        self._pending_ai_reset = True
+                                        self._pending_ai_item = None
+                                        self._ai_cond.notify()
                                 with self._lock:
                                     self._last_detections = []
                                     self._last_person_states = []
@@ -1516,6 +1592,7 @@ class LiveStreamSession:
         *,
         token_exp: Optional[float] = None,
         slot_acquired: bool = False,
+        on_release: Optional[Any] = None,
     ):
         """Async MJPEG generator tự phát hiện client ngắt kết nối và hết hạn JWT để nhả slot."""
         owns_slot = slot_acquired or self.acquire_viewer(max_viewers=None)
@@ -1557,7 +1634,10 @@ class LiveStreamSession:
                 else:
                     await asyncio.sleep(0.04)
         finally:
-            self.release_viewer()
+            if callable(on_release):
+                on_release()
+            else:
+                self.release_viewer()
 
 
 _EVIDENCE_OWNERS_LOCK = threading.Lock()
@@ -1726,6 +1806,10 @@ class LiveEngineManager:
                 )
                 # Cập nhật cấu hình nếu cùng source, site/camera và model không đổi
                 if not model_changed and same_source and (site_id is None or existing.site_id == site_id):
+                    if source != existing.source or bool(trusted_internal_media) != bool(getattr(existing, "trusted_internal_media", False)):
+                        with existing._lock:
+                            existing.source = source
+                            existing.trusted_internal_media = bool(trusted_internal_media)
                     existing.update_config(
                         target_fps=target_fps,
                         ai_fps=ai_fps,
@@ -1856,7 +1940,7 @@ class LiveEngineManager:
                     "ai_fps": s.ai_fps,
                     "active_viewers": s.active_viewers,
                     "source": mask_source(s.source),
-                    "metrics": s.metrics,
+                    "metrics": s.get_stats_snapshot()["metrics"],
                     "error": s.error_message,
                 }
                 for cid, s in self._sessions.items()
@@ -1866,8 +1950,16 @@ class LiveEngineManager:
         with self._lock:
             sessions = list(self._sessions.values())
             self._sessions.clear()
+        threads: List[threading.Thread] = []
         for s in sessions:
-            s.stop()
+            def _stop_one(sess: LiveStreamSession = s) -> None:
+                self._flush_session_telemetry(sess)
+                sess.stop()
+            t = threading.Thread(target=_stop_one, daemon=True)
+            t.start()
+            threads.append(t)
+        for t in threads:
+            t.join(timeout=4.0)
 
 
 # Instance singleton dùng chung toàn service

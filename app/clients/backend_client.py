@@ -115,6 +115,18 @@ def _get_shared_sync_client() -> httpx.Client:
         return _SHARED_SYNC_CLIENT
 
 
+def close_shared_sync_client() -> None:
+    """Đóng shared httpx.Client khi server shutdown."""
+    global _SHARED_SYNC_CLIENT
+    with _SYNC_CLIENT_LOCK:
+        if _SHARED_SYNC_CLIENT is not None and not _SHARED_SYNC_CLIENT.is_closed:
+            try:
+                _SHARED_SYNC_CLIENT.close()
+            except Exception:
+                pass
+        _SHARED_SYNC_CLIENT = None
+
+
 def _sync_request(method: str, url: str, *, timeout: float, **kwargs) -> httpx.Response:
     if httpx.Client is _REAL_HTTPX_CLIENT:
         client = _get_shared_sync_client()

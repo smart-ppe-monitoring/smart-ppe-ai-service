@@ -49,6 +49,7 @@ VIOLATION_NO_BOOTS = "NO_BOOTS"
 VIOLATION_NO_HARNESS = "NO_HARNESS"
 
 # ─── Severity Levels ──────────────────────────────────────────────────────────
+SEVERITY_CRITICAL = "CRITICAL"
 SEVERITY_HIGH = "HIGH"
 SEVERITY_MEDIUM = "MEDIUM"
 SEVERITY_LOW = "LOW"

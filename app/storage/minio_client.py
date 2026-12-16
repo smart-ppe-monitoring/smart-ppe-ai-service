@@ -5,8 +5,10 @@ Secret key is NEVER logged.
 """
 
 import io
+import threading
 import time
 import logging
+import urllib3
 from minio import Minio
 from minio.error import S3Error
 from app import config
@@ -15,19 +17,26 @@ from app.constants import MINIO_EVIDENCE_PREFIX
 logger = logging.getLogger(__name__)
 
 _client: Minio | None = None
+_client_lock = threading.Lock()
 
 
 def get_client() -> Minio:
     global _client
-    if _client is None:
-        _client = Minio(
-            config.MINIO_ENDPOINT,
-            access_key=config.MINIO_ACCESS_KEY,
-            secret_key=config.MINIO_SECRET_KEY,   # not logged
-            secure=config.MINIO_SECURE,
-        )
-        ensure_bucket_exists(_client, config.MINIO_BUCKET_NAME)
-    return _client
+    with _client_lock:
+        if _client is None:
+            http_client = urllib3.PoolManager(
+                timeout=urllib3.Timeout(connect=5.0, read=15.0),
+                retries=urllib3.Retry(total=1, backoff_factor=0.2),
+            )
+            _client = Minio(
+                config.MINIO_ENDPOINT,
+                access_key=config.MINIO_ACCESS_KEY,
+                secret_key=config.MINIO_SECRET_KEY,   # not logged
+                secure=config.MINIO_SECURE,
+                http_client=http_client,
+            )
+            ensure_bucket_exists(_client, config.MINIO_BUCKET_NAME)
+        return _client
 
 
 def ensure_bucket_exists(client: Minio, bucket_name: str) -> None:

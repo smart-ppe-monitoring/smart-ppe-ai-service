@@ -20,9 +20,12 @@ import hmac
 import json
 import logging
 from pathlib import Path
+import os
+import socket
 import threading
 import time
 from typing import Any, Callable, Iterable, Optional, Set
+from urllib.parse import unquote, urlparse
 import urllib.request
 
 from cryptography.exceptions import InvalidSignature
@@ -187,7 +190,7 @@ def _load_static_pem_key() -> Optional[rsa.RSAPublicKey]:
     global _static_pem_cache
     pem_text = (getattr(config, "JWT_PUBLIC_KEY", "") or "").strip()
     if pem_text:
-        cache_sig = (pem_text, "", None)
+        cache_sig: tuple[str, str, Optional[int]] = (pem_text, "", None)
         with _static_key_lock:
             if _static_pem_cache is not None and _static_pem_cache[0] == cache_sig:
                 return _static_pem_cache[1]
@@ -337,6 +340,16 @@ def verify_jwt_token(token: str) -> dict[str, Any]:
             f"Thuật toán '{alg}' không được chấp nhận. Hệ thống chỉ hỗ trợ RS256.",
         )
 
+    now = time.time()
+    exp = payload.get("exp")
+    nbf = payload.get("nbf")
+    is_time_invalid = (
+        not isinstance(exp, (int, float))
+        or isinstance(exp, bool)
+        or now > float(exp)
+        or (isinstance(nbf, (int, float)) and not isinstance(nbf, bool) and now < float(nbf))
+    )
+
     kid_raw = header.get("kid")
     kid = str(kid_raw) if kid_raw is not None else None
     signing_input = f"{header_b64}.{payload_b64}".encode("ascii")
@@ -353,8 +366,8 @@ def verify_jwt_token(token: str) -> dict[str, Any]:
         except Exception:
             continue
 
-    # Nếu chưa verify được (vd. xoay khóa JWKS trên Identity Service), thử tải JWKS một lần
-    if not verified:
+    # Chỉ force-refresh JWKS khi token chưa hết hạn/chưa tới nbf để tránh DoS Identity Service
+    if not verified and not is_time_invalid:
         jwks_keys = _get_candidate_rsa_keys(kid, force_jwks=True)
         for pub_key in jwks_keys:
             try:
@@ -367,16 +380,15 @@ def verify_jwt_token(token: str) -> dict[str, Any]:
                 continue
         if not keys and not jwks_keys:
             raise HTTPException(500, "Cấu hình khóa công khai RS256 chưa sẵn sàng")
+    elif not verified and not keys:
+        raise HTTPException(401, "Token xác thực không hợp lệ hoặc đã hết hạn")
 
     if not verified:
         raise HTTPException(401, "Token xác thực không hợp lệ hoặc đã hết hạn")
 
-    now = time.time()
-    exp = payload.get("exp")
     if not isinstance(exp, (int, float)) or isinstance(exp, bool) or now > float(exp):
         raise HTTPException(401, "Token xác thực không hợp lệ hoặc đã hết hạn")
 
-    nbf = payload.get("nbf")
     if isinstance(nbf, (int, float)) and not isinstance(nbf, bool) and now < float(nbf):
         raise HTTPException(401, "Token xác thực chưa có hiệu lực")
 
@@ -431,6 +443,88 @@ def _resolve_site_ids(payload: dict[str, Any], is_admin: bool) -> Optional[Set[s
     return sites
 
 
+def _encode_resp_command(*parts: str) -> bytes:
+    chunks = [f"*{len(parts)}\r\n".encode("ascii")]
+    for part in parts:
+        raw = str(part).encode("utf-8")
+        chunks.append(f"${len(raw)}\r\n".encode("ascii") + raw + b"\r\n")
+    return b"".join(chunks)
+
+
+def _read_resp_bulk_or_simple(sock: socket.socket) -> Optional[str]:
+    buf = b""
+    while b"\r\n" not in buf:
+        chunk = sock.recv(1024)
+        if not chunk:
+            return None
+        buf += chunk
+        if len(buf) > 4096:
+            return None
+    line, rest = buf.split(b"\r\n", 1)
+    if line.startswith(b"+"):
+        return line[1:].decode("utf-8", errors="ignore")
+    if line.startswith(b"-"):
+        return None
+    if line.startswith(b"$"):
+        try:
+            length = int(line[1:])
+        except ValueError:
+            return None
+        if length < 0:
+            return None
+        while len(rest) < length + 2:
+            chunk = sock.recv(1024)
+            if not chunk:
+                return None
+            rest += chunk
+        return rest[:length].decode("utf-8", errors="ignore")
+    return None
+
+
+def _resolve_redis_endpoint() -> tuple[str, int, str]:
+    redis_url = (getattr(config, "REDIS_URL", "") or "").strip()
+    if redis_url:
+        try:
+            parsed = urlparse(redis_url)
+            host = parsed.hostname or "localhost"
+            port = parsed.port or 6379
+            password = unquote(parsed.password) if parsed.password else ""
+            return host, port, password
+        except Exception:
+            pass
+    host = (getattr(config, "REDIS_HOST", "localhost") or "localhost").strip()
+    port = int(getattr(config, "REDIS_PORT", 6379) or 6379)
+    password = str(getattr(config, "REDIS_PASSWORD", "") or "")
+    return host, port, password
+
+
+def _is_token_revoked_in_redis(user_id: str, iat: Optional[float]) -> bool:
+    """Fail-open Redis check for auth:revoked_before:{user_id} (seconds or ms)."""
+    if os.getenv("PYTEST_CURRENT_TEST") and not getattr(config, "REDIS_ENABLED", False):
+        return False
+    if not getattr(config, "REDIS_ENABLED", False):
+        return False
+    host, port, password = _resolve_redis_endpoint()
+    key = f"auth:revoked_before:{user_id}"
+    try:
+        with socket.create_connection((host, port), timeout=0.3) as sock:
+            sock.settimeout(0.3)
+            if password:
+                sock.sendall(_encode_resp_command("AUTH", password))
+                if _read_resp_bulk_or_simple(sock) is None:
+                    return False
+            sock.sendall(_encode_resp_command("GET", key))
+            raw_val = _read_resp_bulk_or_simple(sock)
+            if not raw_val:
+                return False
+            revoked_num = float(raw_val)
+            revoked_s = revoked_num / 1000.0 if revoked_num > 1e12 else revoked_num
+            issued_s = float(iat) if isinstance(iat, (int, float)) and not isinstance(iat, bool) else 0.0
+            return issued_s <= revoked_s
+    except Exception:
+        return False
+
+
 def authenticate_request(request: Request, allow_internal: bool = True) -> AuthContext:
     # SEC-14: Chặn truyền token qua query string (?token=... hoặc ?ticket=...)
     if request.query_params.get("token") or request.query_params.get("ticket"):
@@ -457,6 +551,11 @@ def authenticate_request(request: Request, allow_internal: bool = True) -> AuthC
     user_id = str(payload.get("id") or payload.get("sub") or "")
     if not user_id:
         raise HTTPException(401, "Token xác thực không hợp lệ")
+
+    raw_iat = payload.get("iat")
+    iat_val = float(raw_iat) if isinstance(raw_iat, (int, float)) and not isinstance(raw_iat, bool) else None
+    if _is_token_revoked_in_redis(user_id, iat_val):
+        raise HTTPException(401, "Phiên đăng nhập đã bị thu hồi")
 
     perms, is_admin = _resolve_permissions(payload)
     site_ids = _resolve_site_ids(payload, is_admin=is_admin)

@@ -96,7 +96,7 @@ def resolve_youtube_url(url: str) -> str:
 def mask_source(source) -> str:
     """Mask credentials in RTSP/HTTP URL string."""
     if isinstance(source, str):
-        return re.sub(r"://([^:@\s]+):(.+)@([^/@\s]+)", r"://\1:***@\3", source)
+        return re.sub(r"://([^:@/\s]+):([^/\s]+)@([^/@\s]+)", r"://\1:***@\3", source)
     return str(source)
 
 
@@ -171,14 +171,25 @@ class VideoReader:
                 try:
                     self.source = resolve_safe_http_stream_redirects(
                         src_stripped,
-                        allowed_rtsp_hosts=allowed_hosts,
-                        allowed_rtsp_cidrs=allowed_cidrs,
+                        allowed_rtsp_hosts=None,
+                        allowed_rtsp_cidrs=None,
                         trusted_internal_media=self.trusted_internal_media,
                     )
                 except ValueError as exc:
                     raise VideoSourceError(str(exc)) from exc
         if self._is_stream and not isinstance(self.source, int):
-            self._cap = cv2.VideoCapture(str(self.source), cv2.CAP_FFMPEG)
+            cap_params: list[int] = []
+            for prop_name in ("CAP_PROP_OPEN_TIMEOUT_MSEC", "CAP_PROP_READ_TIMEOUT_MSEC"):
+                prop_id = getattr(cv2, prop_name, None)
+                if isinstance(prop_id, int):
+                    cap_params.extend([prop_id, 5000])
+            if cap_params:
+                try:
+                    self._cap = cv2.VideoCapture(str(self.source), cv2.CAP_FFMPEG, cap_params)
+                except TypeError:
+                    self._cap = cv2.VideoCapture(str(self.source), cv2.CAP_FFMPEG)
+            else:
+                self._cap = cv2.VideoCapture(str(self.source), cv2.CAP_FFMPEG)
             for prop_name in ("CAP_PROP_OPEN_TIMEOUT_MSEC", "CAP_PROP_READ_TIMEOUT_MSEC"):
                 prop_id = getattr(cv2, prop_name, None)
                 if prop_id is not None:

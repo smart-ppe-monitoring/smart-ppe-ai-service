@@ -18,6 +18,8 @@ logger = logging.getLogger(__name__)
 _DEFAULT_DB_PATH = Path(os.getenv("OFFLINE_BUFFER_DB", OFFLINE_BUFFER_DB))
 DB_PATH = _DEFAULT_DB_PATH
 _DB_LOCK = threading.RLock()
+MAX_OFFLINE_EVENTS = max(100, int(os.getenv("OFFLINE_BUFFER_MAX_ROWS", "5000")))
+DEAD_LETTER_MAX_AGE_DAYS = max(1, int(os.getenv("OFFLINE_BUFFER_DLQ_DAYS", "7")))
 
 
 def _resolve_db_path() -> Path:
@@ -51,11 +53,24 @@ def _get_conn() -> sqlite3.Connection:
 
 
 def save_event(event: ViolationEvent) -> None:
-    """Persist a violation event to the local SQLite buffer."""
+    """Persist a violation event to the local SQLite buffer (bounded & pruning stale DLQ)."""
     payload_json = event.model_dump_json(by_alias=True)
+    dlq_cutoff = f"-{DEAD_LETTER_MAX_AGE_DAYS} days"
     with _DB_LOCK:
         with contextlib.closing(_get_conn()) as conn:
             with conn:
+                conn.execute(
+                    "DELETE FROM offline_events WHERE retried >= 3 AND created_at < datetime('now', ?)",
+                    (dlq_cutoff,),
+                )
+                row = conn.execute("SELECT COUNT(*) FROM offline_events").fetchone()
+                current_total = int(row[0]) if row else 0
+                if current_total >= MAX_OFFLINE_EVENTS:
+                    excess = current_total - MAX_OFFLINE_EVENTS + 1
+                    conn.execute(
+                        "DELETE FROM offline_events WHERE id IN (SELECT id FROM offline_events ORDER BY retried DESC, id ASC LIMIT ?)",
+                        (excess,),
+                    )
                 conn.execute(
                     "INSERT INTO offline_events (payload) VALUES (?)", (payload_json,)
                 )
@@ -80,6 +95,7 @@ def increment_retries(ids: list[int]) -> None:
 def load_batch(max_retries: int = 3) -> tuple[list[int], list[ViolationEvent]]:
     """
     Load up to OFFLINE_BUFFER_BATCH_SIZE pending events with retried < max_retries.
+    Corrupt rows that fail schema validation are dead-lettered individually without poisoning valid rows.
     Returns (ids, events) — caller must call delete_events(ids) after successful publish.
     """
     with _DB_LOCK:
@@ -88,8 +104,28 @@ def load_batch(max_retries: int = 3) -> tuple[list[int], list[ViolationEvent]]:
                 "SELECT id, payload FROM offline_events WHERE retried < ? ORDER BY id LIMIT ?",
                 (max_retries, OFFLINE_BUFFER_BATCH_SIZE),
             ).fetchall()
-    ids = [r[0] for r in rows]
-    events = [ViolationEvent.model_validate_json(r[1]) for r in rows]
+
+    ids: list[int] = []
+    events: list[ViolationEvent] = []
+    corrupt_ids: list[int] = []
+    for row_id, raw_payload in rows:
+        try:
+            ev = ViolationEvent.model_validate_json(raw_payload)
+            ids.append(row_id)
+            events.append(ev)
+        except Exception as exc:
+            logger.error("Offline buffer: dead-lettering corrupt event row id=%s (%s)", row_id, exc)
+            corrupt_ids.append(row_id)
+
+    if corrupt_ids:
+        placeholders = ",".join("?" * len(corrupt_ids))
+        with _DB_LOCK:
+            with contextlib.closing(_get_conn()) as conn:
+                with conn:
+                    conn.execute(
+                        f"UPDATE offline_events SET retried = ? WHERE id IN ({placeholders})",
+                        [max_retries, *corrupt_ids],
+                    )
     return ids, events
 
 

@@ -103,7 +103,11 @@ def flush_offline_buffer(sync: bool = True) -> int:
                 try:
                     for ev in events:
                         publish_violation(ev)
-                    flush_producer(timeout=5.0)
+                    remaining = flush_producer(timeout=5.0, stop_poll_thread=False)
+                    if remaining > 0:
+                        raise RuntimeError(
+                            f"Kafka flush incomplete ({remaining} message(s) remaining)"
+                        )
                 except Exception as k_err:
                     logger.warning(
                         "Kafka offline flush failed (%s), falling back to HTTP batch sync",

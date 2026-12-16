@@ -38,6 +38,7 @@ from app.live_engine import (
     MAX_ROI_POLYGONS,
     UUID_RE,
     _normalize_model_path,
+    evict_unused_detectors,
     live_engine_manager,
     preload_detector,
 )
@@ -307,12 +308,24 @@ class CameraSyncManager:
                     )
                     return reloaded
                 try:
+                    reload_source = sess.source
+                    reload_trusted = bool(getattr(sess, "trusted_internal_media", False))
+                    logical_src = getattr(sess, "logical_source", None)
+                    media_file_id = parse_camera_media_file_id(logical_src or "")
+                    if media_file_id:
+                        resigned = resolve_media_video_presigned_url_sync(
+                            media_file_id,
+                            site_id=sess.site_id,
+                        )
+                        if resigned:
+                            reload_source = resigned
+                            reload_trusted = True
                     self.manager.start_session(
                         camera_id=sess.camera_id,
                         camera_uuid=sess.camera_uuid,
-                        source=sess.source,
-                        logical_source=getattr(sess, "logical_source", None),
-                        trusted_internal_media=bool(getattr(sess, "trusted_internal_media", False)),
+                        source=reload_source,
+                        logical_source=logical_src,
+                        trusted_internal_media=reload_trusted,
                         site_id=sess.site_id,
                         owner_user_id=getattr(sess, "owner_user_id", None),
                         owner_site_id=getattr(sess, "owner_site_id", None),
@@ -355,6 +368,7 @@ class CameraSyncManager:
                     self.active_model_sync_message = (
                         f"Loaded local weights {Path(resolved_local_path).name}"
                     )
+        evict_unused_detectors(resolved_local_path)
         return reloaded
 
     def _reload_and_sync_background(
@@ -416,13 +430,6 @@ class CameraSyncManager:
                 self.active_model_sync_message = (
                     f"Loaded local weights {Path(resolved_local_path).name}"
                 )
-                if not os.getenv("PYTEST_CURRENT_TEST"):
-                    threading.Thread(
-                        target=preload_detector,
-                        args=(resolved_local_path,),
-                        daemon=True,
-                        name="model-deploy-prewarm",
-                    ).start()
 
                 target_norm = _normalize_model_path(resolved_local_path)
                 to_reload = []
@@ -434,6 +441,14 @@ class CameraSyncManager:
                             sess.model_version_id = self.active_model_version_id
                     elif sess.status in ("initializing", "running", "reconnecting"):
                         to_reload.append(sess)
+
+                if not to_reload and not os.getenv("PYTEST_CURRENT_TEST"):
+                    threading.Thread(
+                        target=preload_detector,
+                        args=(resolved_local_path,),
+                        daemon=True,
+                        name="model-deploy-prewarm",
+                    ).start()
 
                 if to_reload:
                     if async_reload:
@@ -535,7 +550,7 @@ class CameraSyncManager:
             )
 
             if (
-                self.active_model_sync_status != "not_synced"
+                self.active_model_sync_status not in ("not_synced", "reload_error")
                 and next_vid == self.active_model_version_id
                 and next_expected == self.active_model_expected_path
                 and same_resolved_state
@@ -917,6 +932,3 @@ class CameraSyncManager:
             self._thread.join(timeout=3.0)
         self._thread = None
         self.stop_telemetry_background()
-
-
-camera_sync_manager = CameraSyncManager()

@@ -1,10 +1,16 @@
 venv/
+.venv/
 __pycache__/
 *.pyc
 .pytest_cache/
 .pytest_temp/
+.mypy_cache/
 offline_buffer.db
 outputs/
 evidences/
+test-ui/uploads/
+test-ui/results/
+keys/
+tests/
 .env
 .git

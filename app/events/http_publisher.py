@@ -5,6 +5,7 @@ Hỗ trợ cả async (cho async service) và sync (cho CV processing loop).
 """
 
 import logging
+import threading
 import httpx
 from app import config
 from app.constants import HTTP_EVENTS_ENDPOINT, HTTP_BATCH_ENDPOINT, OFFLINE_BUFFER_BATCH_SIZE
@@ -13,6 +14,7 @@ from app.schemas.violation_event import ViolationEvent
 logger = logging.getLogger(__name__)
 
 # SEC-17: Persistent connection pools to prevent ephemeral port and socket exhaustion
+_client_lock = threading.Lock()
 _sync_client: httpx.Client | None = None
 _async_client: httpx.AsyncClient | None = None
 
@@ -31,22 +33,35 @@ def _build_internal_headers() -> dict[str, str]:
 
 def get_sync_client() -> httpx.Client:
     global _sync_client
-    if _sync_client is None or _sync_client.is_closed:
-        _sync_client = httpx.Client(
-            timeout=15.0,
-            limits=httpx.Limits(max_keepalive_connections=20, max_connections=50),
-        )
-    return _sync_client
+    with _client_lock:
+        if _sync_client is None or _sync_client.is_closed:
+            _sync_client = httpx.Client(
+                timeout=15.0,
+                limits=httpx.Limits(max_keepalive_connections=20, max_connections=50),
+            )
+        return _sync_client
 
 
 def get_async_client() -> httpx.AsyncClient:
     global _async_client
-    if _async_client is None or _async_client.is_closed:
-        _async_client = httpx.AsyncClient(
-            timeout=15.0,
-            limits=httpx.Limits(max_keepalive_connections=20, max_connections=50),
-        )
-    return _async_client
+    with _client_lock:
+        if _async_client is None or _async_client.is_closed:
+            _async_client = httpx.AsyncClient(
+                timeout=15.0,
+                limits=httpx.Limits(max_keepalive_connections=20, max_connections=50),
+            )
+        return _async_client
+
+
+def close_http_clients() -> None:
+    global _sync_client
+    with _client_lock:
+        if _sync_client is not None and not _sync_client.is_closed:
+            try:
+                _sync_client.close()
+            except Exception:
+                pass
+        _sync_client = None
 
 
 async def publish_event(event: ViolationEvent, sync: bool = False) -> dict:

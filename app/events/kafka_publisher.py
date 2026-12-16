@@ -104,16 +104,18 @@ def publish_violation(event: ViolationEvent) -> None:
         producer.poll(0)
 
 
-def flush_producer(timeout: float = 5.0) -> int:
-    """Flush pending messages in the producer queue and stop background poller cleanly."""
+def flush_producer(timeout: float = 5.0, *, stop_poll_thread: bool = False) -> int:
+    """Flush pending messages in the producer queue and optionally stop background poller."""
     global _poll_thread
+    poll_thr: threading.Thread | None = None
     with _producer_lock:
         prod = _producer
-        poll_thr = _poll_thread
-        _poll_stop_event.set()
-        _poll_thread = None
+        if stop_poll_thread:
+            poll_thr = _poll_thread
+            _poll_stop_event.set()
+            _poll_thread = None
 
-    if poll_thr is not None and poll_thr.is_alive():
+    if stop_poll_thread and poll_thr is not None and poll_thr.is_alive():
         poll_thr.join(timeout=1.0)
 
     if prod is not None:

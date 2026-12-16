@@ -38,6 +38,7 @@ from app.auth import (
     require_any_permission,
 )
 from app.clients.backend_client import (
+    close_shared_sync_client,
     fetch_effective_rules_sync,
     lookup_internal_camera_sync,
     parse_camera_media_file_id,
@@ -45,6 +46,7 @@ from app.clients.backend_client import (
     resolve_media_video_presigned_url_sync,
 )
 from app.events import flush_producer
+from app.events.http_publisher import close_http_clients
 from app.live_api import (
     ConfirmSeconds,
     Fps,
@@ -161,11 +163,17 @@ async def lifespan(_app: FastAPI):
     yield
     camera_sync_manager.stop_telemetry_background()
     camera_sync_manager.stop_background()
-    await asyncio.to_thread(live_engine_manager.stop_all)
     try:
-        flush_producer(timeout=2.0)
+        await asyncio.to_thread(camera_sync_manager.flush_telemetry_once, True)
     except Exception:
         pass
+    await asyncio.to_thread(live_engine_manager.stop_all)
+    try:
+        flush_producer(timeout=2.0, stop_poll_thread=True)
+    except Exception:
+        pass
+    close_shared_sync_client()
+    close_http_clients()
 
 
 app = FastAPI(
