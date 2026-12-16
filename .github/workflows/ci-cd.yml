@@ -30,7 +30,7 @@ jobs:
       - name: Install OpenCV system libraries
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libglib2.0-0
+          sudo apt-get install -y --no-install-recommends libgl1 libglib2.0-0
       - name: Install CPU PyTorch and Python dependencies
         run: |
           python -m pip install --upgrade pip
@@ -41,7 +41,7 @@ jobs:
       - name: Typecheck (mypy)
         run: python -m mypy app --ignore-missing-imports
       - name: Create placeholder model file for path-resolution tests
-        run: printf 'ci-placeholder' > models/yolo11s_joint_phase3.pt
+        run: python -c "from pathlib import Path; Path('models/yolo11s_joint_phase3.pt').write_bytes(b'\x00' * 2048)"
       - name: Run pytest
         run: python -m pytest -q
 
