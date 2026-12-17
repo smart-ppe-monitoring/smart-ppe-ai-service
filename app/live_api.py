@@ -432,6 +432,7 @@ def create_common_live_router(
     upload_dir: Path,
     after_config_fn: Optional[Callable[[], Any]] = None,
     enforce_auth: bool = False,
+    include_snapshot: bool = True,
 ) -> APIRouter:
     """Router chứa các endpoint vận hành Live Engine & Models dùng chung."""
     router = APIRouter()
@@ -620,6 +621,22 @@ def create_common_live_router(
             "target_fps": session.target_fps,
             "ai_fps": session.ai_fps,
         }
+
+    if include_snapshot:
+        @router.get("/api/live/{camera_id}/snapshot", tags=["Live Stream AI Engine"], summary="Lấy 1 khung hình gốc (JPEG) mới nhất phục vụ vẽ ROI")
+        def get_live_snapshot(camera_id: str, auth: Optional[AuthContext] = Depends(camera_read_dep)):
+            session = live_engine_manager.get_session(camera_id)
+            if not session:
+                raise HTTPException(404, f"Không tìm thấy phiên phát cho camera {camera_id}")
+            _assert_session_access(session, auth, enforce_auth)
+            jpeg = session.get_raw_snapshot_jpeg()
+            if not jpeg:
+                raise HTTPException(404, f"Chưa có khung hình gốc khả dụng cho camera {camera_id}")
+            return Response(
+                content=jpeg,
+                media_type="image/jpeg",
+                headers={"Cache-Control": "no-store"},
+            )
 
     @router.post("/api/live/{camera_id}/stop", tags=["Live Stream AI Engine"], summary="Dừng phiên phát trực tiếp")
     def stop_live_camera(

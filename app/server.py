@@ -18,9 +18,11 @@ import threading
 from typing import Annotated, Optional
 import uuid
 
-from fastapi import Body, Depends, FastAPI, File, HTTPException, Request, UploadFile
+from fastapi import Body, Depends, FastAPI, File, HTTPException, Query, Request, Response, UploadFile
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.responses import JSONResponse
+import cv2
+import numpy as np
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
 from app import config
@@ -66,6 +68,7 @@ from app.live_api import (
     resolve_model_path,
 )
 from app.video.stream_security import validate_stream_url_safety
+from app.video.video_reader import VideoReader, VideoSourceError, mask_source
 from app.live_engine import (
     LiveSessionLimitError,
     live_engine_manager,
@@ -640,11 +643,162 @@ async def start_production_live(
     }
 
 
+def _capture_single_frame_jpeg(
+    source: object,
+    *,
+    trusted_internal_media: bool = False,
+    quality: int = 85,
+) -> Optional[bytes]:
+    """Mở nguồn video/stream một lần, chụp khung hình rõ đầu tiên (tránh frame đen đầu video) và đóng ngay."""
+    reader = (
+        VideoReader(source, trusted_internal_media=True)
+        if trusted_internal_media
+        else VideoReader(source)
+    )
+    chosen_frame: Optional[np.ndarray] = None
+    try:
+        with reader:
+            for idx, (_fnum, frame) in enumerate(reader):
+                if frame is None or frame.size == 0:
+                    continue
+                if chosen_frame is None:
+                    chosen_frame = frame.copy()
+                if float(frame.mean()) > 8.0 or idx >= 4:
+                    chosen_frame = frame.copy()
+                    break
+    finally:
+        reader.release()
+
+    if chosen_frame is None or chosen_frame.size == 0:
+        return None
+    safe_q = max(40, min(95, int(quality)))
+    ok, buf = cv2.imencode(".jpg", chosen_frame, [cv2.IMWRITE_JPEG_QUALITY, safe_q])
+    return buf.tobytes() if ok else None
+
+
+@app.get("/api/live/{camera_id}/snapshot", tags=["Live Stream AI Engine"], summary="Chụp 1 khung hình gốc (JPEG) của camera để làm nền vẽ Vùng cấm")
+async def get_production_live_snapshot(
+    camera_id: SafeId,
+    camera_uuid: Optional[SafeId] = Query(default=None),
+    source: Optional[Annotated[str, StringConstraints(max_length=LIVE_SOURCE_MAX_LEN)]] = Query(default=None),
+    auth: AuthContext = Depends(require_any_permission(PERM_PPE_CAMERA_READ)),
+):
+    trimmed_source = source.strip() if isinstance(source, str) and source.strip() else None
+    running_sess = live_engine_manager.get_session(camera_id)
+    if (
+        running_sess is not None
+        and running_sess.status in ("running", "initializing")
+        and (
+            trimmed_source is None
+            or trimmed_source == getattr(running_sess, "logical_source", None)
+        )
+    ):
+        if not can_access_live_session(running_sess, auth):
+            raise HTTPException(403, "Bạn không có quyền truy cập khung hình camera thuộc công trường này")
+        cached_jpeg = running_sess.get_raw_snapshot_jpeg()
+        if cached_jpeg:
+            return Response(
+                content=cached_jpeg,
+                media_type="image/jpeg",
+                headers={"Cache-Control": "no-store"},
+            )
+
+    source_val: object = None
+    trusted_media_flag = False
+    if _needs_internal_camera_lookup(trimmed_source):
+        cam = await asyncio.to_thread(
+            lookup_internal_camera_sync,
+            camera_uuid,
+            camera_id,
+        )
+        if not cam or not cam.get("streamUrl"):
+            raise HTTPException(
+                404,
+                f"Không thể tra cứu URL luồng gốc cho camera {camera_id} từ Camera Service",
+            )
+        resolved_site_id = str(cam.get("siteId") or "") or None
+        if not auth.can_access_site(resolved_site_id):
+            raise HTTPException(403, "Bạn không có quyền truy cập camera thuộc công trường này")
+        raw_cam_source = str(cam["streamUrl"]).strip()
+        media_file_id = parse_camera_media_file_id(raw_cam_source)
+        if media_file_id:
+            presigned = await asyncio.to_thread(
+                resolve_media_video_presigned_url_sync,
+                media_file_id,
+                resolved_site_id,
+            )
+            if not presigned:
+                raise HTTPException(502, "Không thể lấy presigned URL cho video riêng tư của camera")
+            source_val = presigned
+            trusted_media_flag = True
+        else:
+            if raw_cam_source.lower().startswith(("rtsp://", "rtsps://", "http://", "https://")):
+                try:
+                    validate_stream_url_safety(
+                        raw_cam_source,
+                        allowed_rtsp_hosts=LIVE_ALLOWED_RTSP_HOSTS,
+                        allowed_rtsp_cidrs=list(getattr(config, "LIVE_ALLOWED_RTSP_CIDRS", []) or []),
+                    )
+                except ValueError as exc:
+                    raise HTTPException(400, str(exc)) from exc
+            source_val = raw_cam_source
+    else:
+        media_file_id = parse_camera_media_file_id(trimmed_source or "")
+        if media_file_id:
+            info = await asyncio.to_thread(
+                resolve_media_video_presign_info_sync,
+                media_file_id,
+                None,
+            )
+            media_stream_url = pick_media_video_stream_url(info) if info else None
+            if not info or not media_stream_url:
+                raise HTTPException(404, "Không tìm thấy video camera riêng tư hoặc không thể tạo presigned URL")
+            file_site_id = str(info.get("siteId") or "") or None
+            if not auth.can_access_site(file_site_id):
+                raise HTTPException(403, "Bạn không có quyền truy cập video thuộc công trường khác")
+            source_val = media_stream_url
+            trusted_media_flag = True
+        else:
+            source_val = resolve_live_source(
+                trimmed_source or "",
+                upload_dir=UPLOAD_DIR,
+                allowed_rtsp_hosts=LIVE_ALLOWED_RTSP_HOSTS,
+                allow_http_streams=config.LIVE_ALLOW_HTTP_STREAMS,
+            )
+            if isinstance(source_val, str):
+                try:
+                    resolved_src_path = Path(source_val).resolve()
+                    if resolved_src_path.is_relative_to(UPLOAD_DIR.resolve()):
+                        if not can_access_uploaded_file(resolved_src_path.name, UPLOAD_DIR, auth):
+                            raise HTTPException(403, "Bạn không có quyền sử dụng video đã tải lên của công trường khác")
+                except OSError:
+                    pass
+
+    try:
+        jpeg_bytes = await asyncio.to_thread(
+            _capture_single_frame_jpeg,
+            source_val,
+            trusted_internal_media=trusted_media_flag,
+        )
+    except VideoSourceError as exc:
+        raise HTTPException(502, f"Không thể trích khung hình từ nguồn camera: {mask_source(str(exc))}") from exc
+
+    if not jpeg_bytes:
+        raise HTTPException(502, "Không đọc được khung hình hợp lệ từ nguồn camera")
+
+    return Response(
+        content=jpeg_bytes,
+        media_type="image/jpeg",
+        headers={"Cache-Control": "no-store"},
+    )
+
+
 app.include_router(
     create_common_live_router(
         models_dir=MODELS_DIR,
         upload_dir=UPLOAD_DIR,
         enforce_auth=True,
+        include_snapshot=False,
     )
 )
 

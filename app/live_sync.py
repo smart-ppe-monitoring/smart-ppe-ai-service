@@ -120,12 +120,49 @@ def _normalize_polygon_list(raw: Any) -> List[Any]:
     return polygons
 
 
+def _extract_inactive_area_ids(extra_restricted_areas: Optional[List[Any]]) -> set[str]:
+    """Thu thập ID các vùng cấm đã bị vô hiệu hóa ở cấp Site để lọc khỏi ROI của từng camera."""
+    inactive_ids: set[str] = set()
+    if not extra_restricted_areas:
+        return inactive_ids
+    for item in extra_restricted_areas:
+        if not isinstance(item, dict):
+            continue
+        area_id = item.get("id") or item.get("restrictedAreaId")
+        if not area_id:
+            continue
+        enabled = item.get("enabled")
+        status = item.get("status")
+        is_inactive = enabled is False or (
+            isinstance(status, str) and bool(status.strip()) and status.strip().upper() != "ACTIVE"
+        )
+        if is_inactive:
+            inactive_ids.add(str(area_id))
+    return inactive_ids
+
+
+def _filter_active_camera_roi_entries(raw: Any, inactive_area_ids: set[str]) -> Any:
+    if not inactive_area_ids or not isinstance(raw, list):
+        return raw
+    filtered: list[Any] = []
+    for item in raw:
+        if isinstance(item, dict):
+            area_id = item.get("restrictedAreaId") or item.get("id")
+            if area_id is not None and str(area_id) in inactive_area_ids:
+                continue
+        filtered.append(item)
+    return filtered
+
+
 def _extract_roi_polygons_from_config(
     cfg: Optional[dict],
     extra_restricted_areas: Optional[List[Any]] = None,
+    *,
+    include_site_fallback: bool = False,
 ) -> Optional[List[Any]]:
     polygons: List[Any] = []
     seen_signatures: set[tuple[tuple[float, float], ...]] = set()
+    inactive_area_ids = _extract_inactive_area_ids(extra_restricted_areas)
 
     def _append_unique(items: List[Any]) -> None:
         for poly in items:
@@ -135,15 +172,21 @@ def _extract_roi_polygons_from_config(
                 polygons.append(poly)
 
     if isinstance(cfg, dict):
-        # Ưu tiên roiPolygons (đa vùng ROI kèm tên/liên kết restrictedAreaId), fallback về roiPolygon cũ
-        raw_multi = _normalize_polygon_list(cfg.get("roiPolygons"))
-        if raw_multi:
-            _append_unique(raw_multi)
+        # Ưu tiên roiPolygons riêng của camera (lọc bỏ vùng cấm đã INACTIVE ở Site);
+        # chỉ fallback về roiPolygon cũ nếu roiPolygons chưa được khai báo.
+        raw_roi_polygons = cfg.get("roiPolygons")
+        has_explicit_multi = isinstance(raw_roi_polygons, list) and len(raw_roi_polygons) > 0
+        if has_explicit_multi:
+            filtered_multi = _filter_active_camera_roi_entries(raw_roi_polygons, inactive_area_ids)
+            _append_unique(_normalize_polygon_list(filtered_multi))
         else:
             _append_unique(_normalize_polygon_list(cfg.get("roiPolygon")))
-        _append_unique(_normalize_polygon_list(cfg.get("restrictedAreas")))
 
-    if extra_restricted_areas:
+        local_areas = _filter_active_camera_roi_entries(cfg.get("restrictedAreas"), inactive_area_ids)
+        _append_unique(_normalize_polygon_list(local_areas))
+
+    # Không tự trộn vùng cấm từ camera khác trong Site trừ khi bật include_site_fallback=True
+    if include_site_fallback and extra_restricted_areas:
         _append_unique(_normalize_polygon_list(extra_restricted_areas))
 
     if len(polygons) > MAX_ROI_POLYGONS:
@@ -825,7 +868,7 @@ class CameraSyncManager:
                         model_version_id=self.loaded_model_version_id,
                         target_fps=target_fps,
                         ai_fps=ai_fps,
-                        roi_polygons=roi_polygons,
+                        roi_polygons=roi_polygons or [],
                         confirmation_duration_s=eff_confirm_helmet,
                         confirmation_duration_vest_s=eff_confirm_vest,
                         cooldown_s=eff_cooldown,

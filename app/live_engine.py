@@ -397,6 +397,7 @@ class LiveStreamSession:
             f"CAM: {self.camera_id} - DANG KET NOI LUONG VIDEO...",
             "He thong dang mo nguon phat & khoi tao AI...",
         )
+        self._latest_raw_frame: Optional[np.ndarray] = None
         self._jpeg_seq = 1 if self.latest_jpeg_bytes else 0
         self.frame_number = 0
         self.start_time = time.time()
@@ -596,6 +597,7 @@ class LiveStreamSession:
             self._ai_done = True
             self._ai_cond.notify_all()
         with self._lock:
+            self._latest_raw_frame = None
             self._frame_condition.notify_all()
         if self._thread and self._thread.is_alive():
             self._thread.join(timeout=3.0)
@@ -1220,6 +1222,16 @@ class LiveStreamSession:
                 except Exception as e:
                     logger.error("[%s] Error in AI worker step: %s", self.camera_id, mask_source(str(e)))
 
+    def get_raw_snapshot_jpeg(self, quality: int = 85) -> Optional[bytes]:
+        """Trả về ảnh JPEG khung hình gốc (không overlay HUD/ROI) mới nhất của phiên."""
+        with self._lock:
+            raw = self._latest_raw_frame.copy() if self._latest_raw_frame is not None else None
+        if raw is None or raw.size == 0:
+            return None
+        safe_q = max(40, min(95, int(quality)))
+        ok, buf = cv2.imencode(".jpg", raw, [cv2.IMWRITE_JPEG_QUALITY, safe_q])
+        return buf.tobytes() if ok else None
+
     def _encode_and_publish_frame(self, raw_frame: np.ndarray, fps_window: List[float]) -> None:
         """Vẽ overlay (bbox mới nhất + ROI + HUD), nén JPEG và phát tới mọi client MJPEG (bỏ qua encode khi không có viewer)."""
         if self.active_viewers <= 0:
@@ -1234,10 +1246,12 @@ class LiveStreamSession:
         with self._lock:
             detections = self._last_detections
             person_states = self._last_person_states
+            enable_roi = bool(self.enable_restricted_area)
+            roi_snap = list(self.roi_polygons) if enable_roi else []
 
         draw_frame = raw_frame.copy()
         frame_h, frame_w = raw_frame.shape[:2]
-        pixel_roi = resolve_roi_polygons_for_frame(self.roi_polygons, frame_w, frame_h)
+        pixel_roi = resolve_roi_polygons_for_frame(roi_snap, frame_w, frame_h) if enable_roi else []
         draw_detections(
             draw_frame,
             detections,
@@ -1438,6 +1452,8 @@ class LiveStreamSession:
                                     self._last_counts = {"person": 0, "helmet": 0, "safety_vest": 0}
 
                             if frame_num == 1 and not run_ai_inline:
+                                with self._lock:
+                                    self._latest_raw_frame = frame
                                 self._encode_and_publish_frame(frame, fps_window)
 
                             now_perf = time.perf_counter()
@@ -1467,6 +1483,8 @@ class LiveStreamSession:
                                         self._pending_ai_item = (frame_num, frame.copy(), t_frame_s)
                                         self._ai_cond.notify()
 
+                            with self._lock:
+                                self._latest_raw_frame = frame
                             self._encode_and_publish_frame(frame, fps_window)
                 finally:
                     self._stop_ai_worker()
@@ -1551,6 +1569,7 @@ class LiveStreamSession:
             if self._ended_at is None:
                 self._ended_at = time.time()
             with self._lock:
+                self._latest_raw_frame = None
                 self._frame_condition.notify_all()
             logger.info("[%s] Live loop finished", self.camera_id)
 
