@@ -474,10 +474,8 @@ def resolve_media_video_presign_info_sync(
         resp.raise_for_status()
         payload = resp.json()
         data = payload.get("data") if isinstance(payload, dict) else None
-        if isinstance(data, dict):
-            presigned = data.get("presignedUrl")
-            if isinstance(presigned, str) and presigned.startswith(("http://", "https://")):
-                return data
+        if isinstance(data, dict) and pick_media_video_stream_url(data):
+            return data
         return None
     except Exception as exc:
         logger.warning(
@@ -492,10 +490,21 @@ def resolve_media_video_presigned_url_sync(
     file_id: str,
     site_id: Optional[str] = None,
 ) -> Optional[str]:
-    """Lấy trực tiếp presignedUrl ngắn hạn (900s) cho file video camera riêng tư từ Media Service."""
+    """Lấy URL ký ngắn hạn (900s) để AI đọc video camera riêng tư, ưu tiên endpoint nội bộ."""
     info = resolve_media_video_presign_info_sync(file_id=file_id, site_id=site_id)
     if isinstance(info, dict):
-        presigned = info.get("presignedUrl")
-        if isinstance(presigned, str):
-            return presigned
+        return pick_media_video_stream_url(info)
+    return None
+
+
+def pick_media_video_stream_url(info: dict[str, Any]) -> Optional[str]:
+    """
+    Chọn URL cho AI đọc video: ưu tiên internalUrl (vd http://ppe-minio:9000, mạng Docker),
+    fallback presignedUrl (public endpoint cho trình duyệt, vd http://localhost:9000 khi chạy local
+    sẽ bị chặn chống SSRF bên trong container).
+    """
+    for key in ("internalUrl", "presignedUrl"):
+        candidate = info.get(key)
+        if isinstance(candidate, str) and candidate.startswith(("http://", "https://")):
+            return candidate
     return None

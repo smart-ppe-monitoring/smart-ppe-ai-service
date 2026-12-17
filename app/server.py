@@ -44,6 +44,7 @@ from app.clients.backend_client import (
     parse_camera_media_file_id,
     resolve_media_video_presign_info_sync,
     resolve_media_video_presigned_url_sync,
+    pick_media_video_stream_url,
 )
 from app.events import flush_producer
 from app.events.http_publisher import close_http_clients
@@ -549,7 +550,8 @@ async def start_production_live(
                 media_file_id,
                 None,
             )
-            if not info or not info.get("presignedUrl"):
+            media_stream_url = pick_media_video_stream_url(info) if info else None
+            if not info or not media_stream_url:
                 raise HTTPException(
                     404,
                     "Không tìm thấy video camera riêng tư hoặc không thể tạo presigned URL",
@@ -560,7 +562,7 @@ async def start_production_live(
                     403,
                     "Bạn không có quyền khởi chạy video thuộc công trường khác",
                 )
-            source_val = info["presignedUrl"]
+            source_val = media_stream_url
             logical_source_val = str(req.source or "").strip()
             trusted_media_flag = True
             resolved_site_id = file_site_id
