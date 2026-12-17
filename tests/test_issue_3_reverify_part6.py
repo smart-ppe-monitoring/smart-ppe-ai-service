@@ -276,6 +276,7 @@ def test_items5_10c_sandbox_accepts_cooldown_confidence_and_60s_confirm():
                 "cooldown_s": 45.0,
                 "confirmation_duration_s": 45.0,
                 "confirmation_duration_vest_s": 55.0,
+                "confirmation_duration_restricted_s": 50.0,
             },
         )
         assert res_ok.status_code == 200, res_ok.text
@@ -285,6 +286,7 @@ def test_items5_10c_sandbox_accepts_cooldown_confidence_and_60s_confirm():
         assert sess.cooldown_s == 45.0
         assert sess.confirmation_duration_s == 45.0
         assert sess.confirmation_duration_vest_s == 55.0
+        assert sess.confirmation_duration_restricted_s == 50.0
 
     res_too_high = client.post(
         "/api/live/start",

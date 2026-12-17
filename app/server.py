@@ -105,6 +105,7 @@ class ProductionLiveStartRequest(BaseModel):
     roi_polygons: Optional[RoiPolygons] = None
     confirmation_duration_s: ConfirmSeconds = 2.0
     confirmation_duration_vest_s: Optional[ConfirmSeconds] = None
+    confirmation_duration_restricted_s: Optional[ConfirmSeconds] = None
     cooldown_s: Optional[Annotated[float, Field(ge=1.0, le=3600.0, allow_inf_nan=False)]] = None
     confidence_threshold: Optional[Annotated[float, Field(ge=0.05, le=1.0, allow_inf_nan=False)]] = None
     enable_no_helmet: bool = True
@@ -451,6 +452,7 @@ async def start_production_live(
     dispatch_flag = False
     eff_confirm_s = req.confirmation_duration_s
     eff_confirm_vest_s = req.confirmation_duration_vest_s
+    eff_confirm_restricted_s = req.confirmation_duration_restricted_s
     eff_cooldown_s = req.cooldown_s
     eff_confidence = req.confidence_threshold
     eff_no_helmet = req.enable_no_helmet
@@ -523,6 +525,10 @@ async def start_production_live(
         if rules is not None:
             eff_confirm_s = float(rules.helmet_confirmation_s)
             eff_confirm_vest_s = float(rules.vest_confirmation_s)
+            raw_restricted_confirm = getattr(rules, "restricted_area_confirmation_s", None)
+            eff_confirm_restricted_s = float(
+                raw_restricted_confirm if raw_restricted_confirm is not None else eff_confirm_s
+            )
             eff_cooldown_s = float(rules.cooldown_s)
             eff_confidence = float(rules.confidence)
             eff_no_helmet = bool(rules.enable_no_helmet)
@@ -609,6 +615,7 @@ async def start_production_live(
             roi_polygons=resolved_roi,
             confirmation_duration_s=eff_confirm_s,
             confirmation_duration_vest_s=eff_confirm_vest_s,
+            confirmation_duration_restricted_s=eff_confirm_restricted_s,
             cooldown_s=eff_cooldown_s,
             confidence_threshold=eff_confidence,
             enable_no_helmet=eff_no_helmet,

@@ -303,6 +303,7 @@ class LiveStreamSession:
         roi_polygons: Optional[List[Any]] = None,
         confirmation_duration_s: float = 2.0,
         confirmation_duration_vest_s: Optional[float] = None,
+        confirmation_duration_restricted_s: Optional[float] = None,
         cooldown_s: Optional[float] = None,
         confidence_threshold: Optional[float] = None,
         enable_no_helmet: bool = True,
@@ -340,6 +341,9 @@ class LiveStreamSession:
             MIN_CONFIRMATION_DURATION_S,
             float(confirmation_duration_vest_s if confirmation_duration_vest_s is not None else config.CONFIRMATION_DURATION_VEST_S)
         )
+        # None => thời gian xác nhận Vùng cấm theo thời gian xác nhận Mũ một cách động
+        self._confirmation_duration_restricted_override: Optional[float] = None
+        self.confirmation_duration_restricted_s = confirmation_duration_restricted_s
         self.cooldown_s = max(
             1.0,
             float(cooldown_s if cooldown_s is not None else config.COOLDOWN_DURATION_S),
@@ -435,6 +439,18 @@ class LiveStreamSession:
         self._evidence_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix=f"ev-{self.camera_id}")
         self._evidence_semaphore = threading.BoundedSemaphore(16)
 
+    @property
+    def confirmation_duration_restricted_s(self) -> float:
+        """Thời gian xác nhận Vùng cấm đang hiệu lực (override riêng hoặc theo Mũ khi chưa cấu hình)."""
+        override = getattr(self, "_confirmation_duration_restricted_override", None)
+        return float(override) if override is not None else float(self.confirmation_duration_s)
+
+    @confirmation_duration_restricted_s.setter
+    def confirmation_duration_restricted_s(self, value: Optional[float]) -> None:
+        self._confirmation_duration_restricted_override = (
+            max(MIN_CONFIRMATION_DURATION_S, float(value)) if value is not None else None
+        )
+
     def update_config(
         self,
         target_fps: Optional[float] = None,
@@ -446,6 +462,7 @@ class LiveStreamSession:
         enable_scene_cut: Optional[bool] = None,
         confirmation_duration_s: Optional[float] = None,
         confirmation_duration_vest_s: Optional[float] = None,
+        confirmation_duration_restricted_s: Optional[float] = None,
         cooldown_s: Optional[float] = None,
         confidence_threshold: Optional[float] = None,
         dispatch_enabled: Optional[bool] = None,
@@ -477,6 +494,8 @@ class LiveStreamSession:
                 self.confirmation_duration_s = max(MIN_CONFIRMATION_DURATION_S, float(confirmation_duration_s))
             if confirmation_duration_vest_s is not None:
                 self.confirmation_duration_vest_s = max(MIN_CONFIRMATION_DURATION_S, float(confirmation_duration_vest_s))
+            if confirmation_duration_restricted_s is not None:
+                self.confirmation_duration_restricted_s = confirmation_duration_restricted_s
             if cooldown_s is not None:
                 self.cooldown_s = max(1.0, float(cooldown_s))
             if confidence_threshold is not None:
@@ -504,6 +523,7 @@ class LiveStreamSession:
                 "confidence_threshold": self.confidence_threshold,
                 "confirmation_duration_s": self.confirmation_duration_s,
                 "confirmation_duration_vest_s": self.confirmation_duration_vest_s,
+                "confirmation_duration_restricted_s": self.confirmation_duration_restricted_s,
                 "cooldown_s": self.cooldown_s,
                 "enable_no_helmet": self.enable_no_helmet,
                 "enable_no_vest": self.enable_no_vest,
@@ -901,11 +921,13 @@ class LiveStreamSession:
             self._e2e_latencies_ms.append(float(e2e_latency))
             if len(self._e2e_latencies_ms) > 200:
                 self._e2e_latencies_ms.pop(0)
-            fallback_duration = (
-                self.confirmation_duration_vest_s
-                if "VEST" in (getattr(ev, "violation_type", "") or "").upper()
-                else self.confirmation_duration_s
-            )
+            vt_upper = (getattr(ev, "violation_type", "") or "").upper()
+            if "VEST" in vt_upper:
+                fallback_duration = self.confirmation_duration_vest_s
+            elif vt_upper == VIOLATION_RESTRICTED_AREA:
+                fallback_duration = self.confirmation_duration_restricted_s
+            else:
+                fallback_duration = self.confirmation_duration_s
             self.recent_violations.append({
                 "event_id": ev.event_id,
                 "camera_id": self.camera_id,
@@ -966,6 +988,7 @@ class LiveStreamSession:
             cooldown_snap = float(self.cooldown_s)
             confirm_helmet_snap = float(self.confirmation_duration_s)
             confirm_vest_snap = float(self.confirmation_duration_vest_s)
+            confirm_restricted_snap = float(self.confirmation_duration_restricted_s)
             enable_no_helmet_snap = bool(self.enable_no_helmet)
             enable_no_vest_snap = bool(self.enable_no_vest)
             enable_restricted_area_snap = bool(self.enable_restricted_area)
@@ -1003,7 +1026,7 @@ class LiveStreamSession:
         confirmation.duration_map = {
             VIOLATION_NO_HELMET: confirm_helmet_snap,
             VIOLATION_NO_VEST: confirm_vest_snap,
-            VIOLATION_RESTRICTED_AREA: confirm_helmet_snap,
+            VIOLATION_RESTRICTED_AREA: confirm_restricted_snap,
         }
 
         # Bảo vệ chuỗi vi phạm & ảnh đối chứng trước hiện tượng che khuất/nhấp nháy ngắn (<1.5s)
@@ -1314,7 +1337,7 @@ class LiveStreamSession:
             duration_map={
                 VIOLATION_NO_HELMET: self.confirmation_duration_s,
                 VIOLATION_NO_VEST: self.confirmation_duration_vest_s,
-                VIOLATION_RESTRICTED_AREA: self.confirmation_duration_s,
+                VIOLATION_RESTRICTED_AREA: self.confirmation_duration_restricted_s,
             },
         )
         dedup = ViolationDeduplicator(camera_id=self.camera_id, cooldown_s=self.cooldown_s)
@@ -1793,6 +1816,7 @@ class LiveEngineManager:
         roi_polygons: Optional[List[Any]] = None,
         confirmation_duration_s: float = 2.0,
         confirmation_duration_vest_s: Optional[float] = None,
+        confirmation_duration_restricted_s: Optional[float] = None,
         cooldown_s: Optional[float] = None,
         confidence_threshold: Optional[float] = None,
         enable_no_helmet: bool = True,
@@ -1839,6 +1863,7 @@ class LiveEngineManager:
                         enable_scene_cut=enable_scene_cut,
                         confirmation_duration_s=confirmation_duration_s,
                         confirmation_duration_vest_s=confirmation_duration_vest_s,
+                        confirmation_duration_restricted_s=confirmation_duration_restricted_s,
                         cooldown_s=cooldown_s,
                         confidence_threshold=confidence_threshold,
                         dispatch_enabled=dispatch_enabled,
@@ -1892,6 +1917,7 @@ class LiveEngineManager:
             roi_polygons=roi_polygons,
             confirmation_duration_s=confirmation_duration_s,
             confirmation_duration_vest_s=confirmation_duration_vest_s,
+            confirmation_duration_restricted_s=confirmation_duration_restricted_s,
             cooldown_s=cooldown_s if cooldown_s is not None else config.COOLDOWN_DURATION_S,
             confidence_threshold=confidence_threshold,
             enable_no_helmet=enable_no_helmet,

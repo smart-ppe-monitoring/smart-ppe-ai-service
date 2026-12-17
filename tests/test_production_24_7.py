@@ -626,6 +626,7 @@ def test_sync_once_applies_dynamic_safety_rules_and_preserves_on_outage():
         confidence=0.65,
         helmet_confirmation_s=10.0,
         vest_confirmation_s=14.0,
+        restricted_area_confirmation_s=7.0,
         cooldown_s=120,
         enable_no_helmet=True,
         enable_no_vest=False,
@@ -648,6 +649,7 @@ def test_sync_once_applies_dynamic_safety_rules_and_preserves_on_outage():
             assert sess.confidence_threshold == 0.65
             assert sess.confirmation_duration_s == 10.0
             assert sess.confirmation_duration_vest_s == 14.0
+            assert sess.confirmation_duration_restricted_s == 7.0
             assert sess.cooldown_s == 120.0
 
             # Site Service temporarily unreachable (returns None) -> MUST keep existing config, NOT overwrite with defaults
@@ -664,6 +666,7 @@ def test_sync_once_applies_dynamic_safety_rules_and_preserves_on_outage():
             assert sess_after.confidence_threshold == 0.65
             assert sess_after.confirmation_duration_s == 10.0
             assert sess_after.confirmation_duration_vest_s == 14.0
+            assert sess_after.confirmation_duration_restricted_s == 7.0
             assert sess_after.cooldown_s == 120.0
         finally:
             mgr.stop_all()
@@ -1048,6 +1051,8 @@ def test_get_live_stats_includes_dispatch_enabled(prod_client):
             assert prod_body["active_config"]["confidence_threshold"] == 0.72
             assert prod_body["active_config"]["confirmation_duration_s"] == 2.5
             assert prod_body["active_config"]["confirmation_duration_vest_s"] == 4.5
+            # Chưa cấu hình Vùng cấm -> theo Mũ
+            assert prod_body["active_config"]["confirmation_duration_restricted_s"] == 2.5
             assert prod_body["active_config"]["cooldown_s"] == 60.0
 
             patch_res = prod_client.patch(
@@ -1059,5 +1064,15 @@ def test_get_live_stats_includes_dispatch_enabled(prod_client):
             prod_after = prod_client.get("/api/live/CAM-STATS-PROD/stats", headers=admin_hdrs).json()
             assert prod_after["active_config"]["confidence_threshold"] == 0.65
             assert prod_after["active_config"]["cooldown_s"] == 25.0
+
+            restricted_patch = prod_client.patch(
+                "/api/live/CAM-STATS-PROD/config",
+                headers=admin_hdrs,
+                json={"confirmation_duration_restricted_s": 1.0},
+            )
+            assert restricted_patch.status_code == 200
+            prod_restricted = prod_client.get("/api/live/CAM-STATS-PROD/stats", headers=admin_hdrs).json()
+            assert prod_restricted["active_config"]["confirmation_duration_restricted_s"] == 1.0
+            assert prod_restricted["active_config"]["confirmation_duration_s"] == 2.5
         finally:
             le.live_engine_manager.stop_all()

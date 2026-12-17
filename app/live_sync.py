@@ -379,6 +379,7 @@ class CameraSyncManager:
                         roi_polygons=sess.roi_polygons,
                         confirmation_duration_s=sess.confirmation_duration_s,
                         confirmation_duration_vest_s=sess.confirmation_duration_vest_s,
+                        confirmation_duration_restricted_s=getattr(sess, "confirmation_duration_restricted_s", None),
                         cooldown_s=sess.cooldown_s,
                         confidence_threshold=sess.confidence_threshold,
                         enable_no_helmet=sess.enable_no_helmet,
@@ -806,6 +807,10 @@ class CameraSyncManager:
                     eff_confidence = float(rules.confidence)
                     eff_confirm_helmet = float(rules.helmet_confirmation_s)
                     eff_confirm_vest = float(rules.vest_confirmation_s)
+                    raw_restricted_confirm = getattr(rules, "restricted_area_confirmation_s", None)
+                    eff_confirm_restricted = float(
+                        raw_restricted_confirm if raw_restricted_confirm is not None else eff_confirm_helmet
+                    )
                     eff_cooldown = float(rules.cooldown_s)
                 elif existing_session is not None:
                     # Site Service tạm gián đoạn -> giữ nguyên cấu hình đang chạy, tuyệt đối không reset về mặc định
@@ -815,6 +820,11 @@ class CameraSyncManager:
                     eff_confidence = existing_session.confidence_threshold
                     eff_confirm_helmet = existing_session.confirmation_duration_s
                     eff_confirm_vest = existing_session.confirmation_duration_vest_s
+                    eff_confirm_restricted = getattr(
+                        existing_session, "confirmation_duration_restricted_s", None
+                    )
+                    if eff_confirm_restricted is None:
+                        eff_confirm_restricted = eff_confirm_helmet
                     eff_cooldown = existing_session.cooldown_s
                 else:
                     eff_no_helmet = True
@@ -823,6 +833,7 @@ class CameraSyncManager:
                     eff_confidence = config.CONFIDENCE_THRESHOLD
                     eff_confirm_helmet = float(config.CONFIRMATION_DURATION_HELMET_S)
                     eff_confirm_vest = float(config.CONFIRMATION_DURATION_VEST_S)
+                    eff_confirm_restricted = eff_confirm_helmet
                     eff_cooldown = float(config.COOLDOWN_DURATION_S)
 
                 try:
@@ -871,6 +882,7 @@ class CameraSyncManager:
                         roi_polygons=roi_polygons or [],
                         confirmation_duration_s=eff_confirm_helmet,
                         confirmation_duration_vest_s=eff_confirm_vest,
+                        confirmation_duration_restricted_s=eff_confirm_restricted,
                         cooldown_s=eff_cooldown,
                         confidence_threshold=eff_confidence,
                         enable_no_helmet=eff_no_helmet,

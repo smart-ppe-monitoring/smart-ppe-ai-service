@@ -75,6 +75,7 @@ class LiveStartRequest(BaseModel):
     roi_polygons: Optional[RoiPolygons] = None
     confirmation_duration_s: ConfirmSeconds = 2.0
     confirmation_duration_vest_s: Optional[ConfirmSeconds] = None
+    confirmation_duration_restricted_s: Optional[ConfirmSeconds] = None
     cooldown_s: Optional[Annotated[float, Field(ge=1.0, le=3600.0, allow_inf_nan=False)]] = None
     confidence_threshold: Optional[Annotated[float, Field(ge=0.05, le=1.0, allow_inf_nan=False)]] = None
     enable_no_helmet: bool = True
@@ -95,6 +96,7 @@ class LiveConfigUpdateRequest(BaseModel):
     enable_scene_cut: Optional[bool] = None
     confirmation_duration_s: Optional[ConfirmSeconds] = None
     confirmation_duration_vest_s: Optional[ConfirmSeconds] = None
+    confirmation_duration_restricted_s: Optional[ConfirmSeconds] = None
     cooldown_s: Optional[Annotated[float, Field(ge=1.0, le=3600.0, allow_inf_nan=False)]] = None
     confidence_threshold: Optional[Annotated[float, Field(ge=0.05, le=1.0, allow_inf_nan=False)]] = None
 
@@ -543,6 +545,7 @@ def create_common_live_router(
                 "confidence_threshold": getattr(session, "confidence_threshold", None),
                 "confirmation_duration_s": getattr(session, "confirmation_duration_s", None),
                 "confirmation_duration_vest_s": getattr(session, "confirmation_duration_vest_s", None),
+                "confirmation_duration_restricted_s": getattr(session, "confirmation_duration_restricted_s", None),
                 "cooldown_s": getattr(session, "cooldown_s", None),
                 "enable_no_helmet": getattr(session, "enable_no_helmet", None),
                 "enable_no_vest": getattr(session, "enable_no_vest", None),
@@ -612,6 +615,7 @@ def create_common_live_router(
             enable_scene_cut=req.enable_scene_cut,
             confirmation_duration_s=req.confirmation_duration_s,
             confirmation_duration_vest_s=req.confirmation_duration_vest_s,
+            confirmation_duration_restricted_s=req.confirmation_duration_restricted_s,
             cooldown_s=req.cooldown_s,
             confidence_threshold=req.confidence_threshold,
         )

@@ -764,6 +764,7 @@ def start_live(req: LiveStartRequest):
             roi_polygons=req.roi_polygons,
             confirmation_duration_s=req.confirmation_duration_s,
             confirmation_duration_vest_s=req.confirmation_duration_vest_s,
+            confirmation_duration_restricted_s=req.confirmation_duration_restricted_s,
             cooldown_s=req.cooldown_s,
             confidence_threshold=req.confidence_threshold,
             enable_no_helmet=req.enable_no_helmet,

@@ -255,6 +255,10 @@ def run_pipeline(
     vest_confirmation_duration = (
         rules.vest_confirmation_s if rules else config.CONFIRMATION_DURATION_VEST_S
     )
+    restricted_confirmation_duration = getattr(rules, "restricted_area_confirmation_s", None) if rules else None
+    if restricted_confirmation_duration is None:
+        # Thiếu trường -> theo thời gian xác nhận Mũ đang hiệu lực
+        restricted_confirmation_duration = helmet_confirmation_duration
     cooldown_duration = rules.cooldown_s if rules else config.COOLDOWN_DURATION_S
     conf_threshold = rules.confidence if rules else config.CONFIDENCE_THRESHOLD
 
@@ -299,7 +303,7 @@ def run_pipeline(
         duration_map={
             VIOLATION_NO_HELMET: helmet_confirmation_duration,
             VIOLATION_NO_VEST: vest_confirmation_duration,
-            VIOLATION_RESTRICTED_AREA: helmet_confirmation_duration,
+            VIOLATION_RESTRICTED_AREA: restricted_confirmation_duration,
         },
     )
     dedup = ViolationDeduplicator(camera_id=camera_id, cooldown_s=cooldown_duration)

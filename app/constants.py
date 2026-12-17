@@ -59,6 +59,9 @@ DEFAULT_CONFIDENCE_THRESHOLD: float = 0.8
 DEFAULT_CONFIRMATION_DURATION_S: int = 2       # seconds
 DEFAULT_CONFIRMATION_DURATION_HELMET_S: float = 2.0  # seconds
 DEFAULT_CONFIRMATION_DURATION_VEST_S: float = 4.0    # seconds (allows transient profile turns/occlusion)
+# Default cho cấu hình site mới. KHÔNG dùng làm fallback runtime khi payload thiếu trường:
+# khi thiếu restrictedAreaConfirmationDuration, thời gian xác nhận Vùng cấm = thời gian xác nhận Mũ đang hiệu lực.
+DEFAULT_CONFIRMATION_DURATION_RESTRICTED_S: float = 2.0  # seconds
 DEFAULT_PROFILE_ASPECT_RATIO_MIN: float = 0.24       # below this W/H ratio, person is in profile view
 DEFAULT_COMPLIANT_GRACE_PERIOD_S: float = 1.0        # grace period before starting candidate streak
 DEFAULT_COOLDOWN_DURATION_S: int = 30           # seconds

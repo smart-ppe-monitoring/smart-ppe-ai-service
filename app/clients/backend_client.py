@@ -59,6 +59,7 @@ class SafetyRulesConfig:
         helmet_confirmation_s: Optional[float] = None,
         vest_confirmation_s: Optional[float] = None,
         restricted_areas: Optional[list[dict[str, Any]]] = None,
+        restricted_area_confirmation_s: Optional[float] = None,
     ):
         resolved_helmet = (
             helmet_confirmation_s
@@ -78,6 +79,12 @@ class SafetyRulesConfig:
         self.helmet_confirmation_s = float(resolved_helmet)
         self.confirmation_s = self.helmet_confirmation_s  # Backward-compatible alias
         self.vest_confirmation_s = float(resolved_vest)
+        # Thiếu trường (service/payload cũ) -> theo thời gian xác nhận Mũ đã resolve
+        self.restricted_area_confirmation_s = float(
+            restricted_area_confirmation_s
+            if restricted_area_confirmation_s is not None
+            else self.helmet_confirmation_s
+        )
         self.cooldown_s = int(cooldown_s)
         self.enable_no_helmet = enable_no_helmet
         self.enable_no_vest = enable_no_vest
@@ -156,6 +163,10 @@ def _parse_safety_rules_payload(data: dict) -> SafetyRulesConfig:
     if raw_vest is None:
         raw_vest = DEFAULT_CONFIRMATION_DURATION_VEST_S
 
+    raw_restricted_confirm = data.get("restrictedAreaConfirmationDuration")
+    if raw_restricted_confirm is None:
+        raw_restricted_confirm = raw_helmet
+
     raw_restricted_areas = data.get("restrictedAreas")
     restricted_areas = (
         [item for item in raw_restricted_areas if isinstance(item, dict)]
@@ -167,6 +178,7 @@ def _parse_safety_rules_payload(data: dict) -> SafetyRulesConfig:
         confidence=float(data.get("confidenceThreshold", DEFAULT_CONFIDENCE_THRESHOLD)),
         helmet_confirmation_s=float(raw_helmet),
         vest_confirmation_s=float(raw_vest),
+        restricted_area_confirmation_s=float(raw_restricted_confirm),
         cooldown_s=int(data.get("cooldownDuration", DEFAULT_COOLDOWN_DURATION_S)),
         enable_no_helmet=bool(data.get("enableNoHelmet", rules_dict.get("enableNoHelmet", True))),
         enable_no_vest=bool(data.get("enableNoVest", rules_dict.get("enableNoVest", True))),

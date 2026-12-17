@@ -281,6 +281,7 @@ def test_api_live_endpoints_flow():
             "enable_restricted_area": True,
             "confirmation_duration_s": 2.5,
             "confirmation_duration_vest_s": 4.5,
+            "confirmation_duration_restricted_s": 1.5,
             "cooldown_s": 45.0,
             "confidence_threshold": 0.72,
         }
@@ -304,6 +305,7 @@ def test_api_live_endpoints_flow():
         assert ac["ai_fps"] == 15.0
         assert ac["confirmation_duration_s"] == 2.5
         assert ac["confirmation_duration_vest_s"] == 4.5
+        assert ac["confirmation_duration_restricted_s"] == 1.5
         assert ac["cooldown_s"] == 45.0
         assert ac["confidence_threshold"] == 0.72
         assert ac["enable_no_helmet"] is True
@@ -320,6 +322,7 @@ def test_api_live_endpoints_flow():
             "confidence_threshold": 0.65,
             "confirmation_duration_s": 1.5,
             "confirmation_duration_vest_s": 3.5,
+            "confirmation_duration_restricted_s": 6.0,
         }
         res_patch = client.patch("/api/live/CAM-E2E-TEST/config", json=patch_payload)
         assert res_patch.status_code == 200
@@ -336,6 +339,7 @@ def test_api_live_endpoints_flow():
         assert ac_after["confidence_threshold"] == 0.65
         assert ac_after["confirmation_duration_s"] == 1.5
         assert ac_after["confirmation_duration_vest_s"] == 3.5
+        assert ac_after["confirmation_duration_restricted_s"] == 6.0
 
         # 4. List active sessions
         res_list = client.get("/api/live/sessions")
@@ -419,7 +423,7 @@ def test_live_stream_vest_confirmation_duration_4s():
         duration_map={
             VIOLATION_NO_HELMET: session.confirmation_duration_s,
             VIOLATION_NO_VEST: session.confirmation_duration_vest_s,
-            VIOLATION_RESTRICTED_AREA: session.confirmation_duration_s,
+            VIOLATION_RESTRICTED_AREA: session.confirmation_duration_restricted_s,
         },
     )
     dedup = ViolationDeduplicator(camera_id="CAM-VEST-TEST", cooldown_s=30.0)
