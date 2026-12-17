@@ -820,11 +820,12 @@ class CameraSyncManager:
                     eff_confidence = existing_session.confidence_threshold
                     eff_confirm_helmet = existing_session.confirmation_duration_s
                     eff_confirm_vest = existing_session.confirmation_duration_vest_s
-                    eff_confirm_restricted = getattr(
+                    existing_restricted = getattr(
                         existing_session, "confirmation_duration_restricted_s", None
                     )
-                    if eff_confirm_restricted is None:
-                        eff_confirm_restricted = eff_confirm_helmet
+                    eff_confirm_restricted = float(
+                        existing_restricted if existing_restricted is not None else eff_confirm_helmet
+                    )
                     eff_cooldown = existing_session.cooldown_s
                 else:
                     eff_no_helmet = True
