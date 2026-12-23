@@ -1,21 +1,38 @@
 # Model Weights
 
-Thư mục này chứa file trọng số `.pt` của YOLO. **Không commit lên Git (đã khai báo trong `.gitignore`).**
+Thư mục này chứa các file trọng số (`.pt`, `.onnx`) của mô hình YOLO dùng cho `smart-ppe-ai-service`.
 
-## Mô hình đang sử dụng: YOLO11s (Fine-tuned)
+Các file trọng số **không được commit lên Git** (đã khai báo trong `.gitignore`).
 
-File: `models/yolo11s-best.pt` (hoặc alias `models/yolo11m-best.pt`)  
-Kích thước file: **19.18 MB** (9.4M params, 21.5 GFLOPs).
+## Tải trọng số mô hình
 
-### Thông số kỹ thuật & Đánh giá thực nghiệm
+Tải các file trọng số tại Google Drive:
 
-| Model               | Params | GFLOPs | mAP@50     | mAP@50-95  | Precision  | Recall     | AP@50 (person) | AP@50 (helmet) | AP@50 (safety_vest) |
-| ------------------- | ------ | ------ | ---------- | ---------- | ---------- | ---------- | -------------- | -------------- | ------------------- |
-| **yolo11s-best.pt** | 9.4M   | 21.5   | **0.9307** | **0.6236** | **0.9337** | **0.8792** | 0.8894         | 0.9626         | 0.9400              |
+- **Link Google Drive:** [Thư mục Model Weights](https://drive.google.com/drive/folders/1jwdn7KcJJdzea8p1FQskWlGFwURAE-As?usp=sharing)
+- Đường dẫn trực tiếp: https://drive.google.com/drive/folders/1jwdn7KcJJdzea8p1FQskWlGFwURAE-As?usp=sharing
 
-### Cách cấu hình trong `.env`
+### Hướng dẫn cài đặt
+
+1. Truy cập đường dẫn Google Drive ở trên và tải file trọng số cần sử dụng (mặc định: `yolo11s_joint_phase3.pt`).
+2. Đặt các file `.pt` (hoặc `.onnx`) trực tiếp vào thư mục `smart-ppe-ai-service/models/`.
+3. Cấu hình đường dẫn tương ứng trong file `.env` của `smart-ppe-ai-service`.
+
+## Cấu hình trong `.env`
+
+Mặc định service sử dụng `models/yolo11s_joint_phase3.pt` (theo `.env.example` và `app/config.py`):
 
 ```env
-YOLO_MODEL_PATH=models/yolo11s-best.pt
+YOLO_MODEL_PATH=models/yolo11s_joint_phase3.pt
 MODEL_IMGSZ=640
+DEVICE=
 ```
+
+- `YOLO_MODEL_PATH`: đường dẫn đến file trọng số trong thư mục `models/`.
+- `MODEL_IMGSZ`: kích thước ảnh đầu vào (mặc định `640`).
+- `DEVICE`: để trống để hệ thống tự động chọn thiết bị suy luận phù hợp.
+
+## Nguồn dữ liệu & Video tham khảo
+
+- **Kaggle Dataset (PPE):** https://www.kaggle.com/datasets/ndomalau/personal-protective-equipment-ppe-dataset/data
+- **YouTube Playlist 1:** https://youtube.com/playlist?list=PLDOLPspWIA90&si=R6Lsz5FuIC3sM6Yd
+- **YouTube Playlist 2:** https://youtube.com/playlist?list=PLDSluuAXSlMs&si=M3EizL2q7H8Lu5Uq
