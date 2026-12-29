@@ -2,9 +2,10 @@
 
 Mọi model YOLO đều được đưa về Detection(class_name, confidence, bbox x1y1x2y2)
 thông qua ánh xạ TÊN lớp — pipeline không phụ thuộc ID số của từng model,
-nên đổi model chỉ cần sửa config.
+hỗ trợ cả 3 lớp lõi lẫn danh sách lớp động nạp từ SafetyRuleCatalog & ModelCapability.
 """
 from dataclasses import dataclass
+import threading
 from typing import Optional
 
 PERSON = "person"
@@ -21,6 +22,9 @@ LABEL_ALIASES = {
     "vest": SAFETY_VEST,
 }
 
+_DYNAMIC_ALIASES_LOCK = threading.RLock()
+_DYNAMIC_LABEL_ALIASES: dict[str, str] = {}
+
 
 @dataclass
 class Detection:
@@ -34,12 +38,55 @@ def _norm(name: str) -> str:
     return str(name).strip().lower().replace("-", "").replace("_", "").replace(" ", "")
 
 
-def map_class_name(model_name: str):
-    """Tên lớp từ model -> tên chuẩn project; None nếu ngoài 3 lớp cần dùng."""
-    return LABEL_ALIASES.get(_norm(model_name))
+def set_dynamic_label_aliases(alias_map: dict[str, str]) -> None:
+    """Cập nhật bảng ánh xạ lớp động từ SafetyRuleCatalog / ModelCapability (thread-safe)."""
+    normalized: dict[str, str] = {}
+    for raw_key, target_cls in (alias_map or {}).items():
+        k = _norm(raw_key)
+        v = str(target_cls or "").strip().lower()
+        if k and v:
+            normalized[k] = v
+    with _DYNAMIC_ALIASES_LOCK:
+        _DYNAMIC_LABEL_ALIASES.clear()
+        _DYNAMIC_LABEL_ALIASES.update(normalized)
 
 
-def normalize_results(results, frame_w: int, frame_h: int):
+def reset_dynamic_label_aliases() -> None:
+    """Xóa toàn bộ bảng ánh xạ lớp động, quay về 3 lớp mặc định."""
+    with _DYNAMIC_ALIASES_LOCK:
+        _DYNAMIC_LABEL_ALIASES.clear()
+
+
+def get_dynamic_label_aliases() -> dict[str, str]:
+    with _DYNAMIC_ALIASES_LOCK:
+        return dict(_DYNAMIC_LABEL_ALIASES)
+
+
+def map_class_name(
+    model_name: str,
+    extra_aliases: Optional[dict[str, str]] = None,
+) -> Optional[str]:
+    """Tên lớp từ model -> tên chuẩn project; None nếu ngoài tập lớp đang quan tâm."""
+    key = _norm(model_name)
+    if not key:
+        return None
+    if extra_aliases:
+        mapped = extra_aliases.get(key)
+        if mapped:
+            return mapped
+    with _DYNAMIC_ALIASES_LOCK:
+        dyn = _DYNAMIC_LABEL_ALIASES.get(key)
+    if dyn:
+        return dyn
+    return LABEL_ALIASES.get(key)
+
+
+def normalize_results(
+    results,
+    frame_w: int,
+    frame_h: int,
+    extra_aliases: Optional[dict[str, str]] = None,
+):
     """Chuyển ultralytics Results (1 frame) -> list[Detection].
 
     Bbox được đổi từ (x1,y1,x2,y2) float sang số nguyên và cắt về trong ảnh.
@@ -52,7 +99,7 @@ def normalize_results(results, frame_w: int, frame_h: int):
 
     track_ids = getattr(boxes, "id", None)
     for i, (xyxy, conf, cls) in enumerate(zip(boxes.xyxy, boxes.conf, boxes.cls)):
-        name = map_class_name(names.get(int(cls), ""))
+        name = map_class_name(names.get(int(cls), ""), extra_aliases=extra_aliases)
         if name is None:
             continue
         x1 = max(0.0, min(float(xyxy[0]), frame_w))

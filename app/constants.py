@@ -7,7 +7,15 @@ import os
 
 # ─── Kafka ───────────────────────────────────────────────────────────────────
 KAFKA_TOPIC_VIOLATION = "ppe.violation.detected"
+KAFKA_TOPIC_CATALOG_UPDATED = "ppe.catalog.updated"
+KAFKA_TOPIC_RULES_UPDATED = "ppe.rules.updated"
+KAFKA_TOPIC_AI_MODEL_DEPLOYED = "ppe.ai_model.deployed"
 KAFKA_PRODUCER_ID = "ai-inference-engine"
+
+# ─── Redis Pub/Sub Channels (Hot-Reload) ─────────────────────────────────────
+REDIS_CHANNEL_CATALOG_UPDATED = "ppe.catalog.updated"
+REDIS_CHANNEL_RULES_UPDATED = "ppe.rules.updated"
+REDIS_CHANNEL_AI_MODEL_DEPLOYED = "ppe.ai_model.deployed"
 
 # ─── HTTP Integration Endpoints ───────────────────────────────────────────────
 HTTP_EVENTS_ENDPOINT = "/api/v1/integration/ai-vision/events"
@@ -16,6 +24,7 @@ HTTP_SAFETY_RULES_DEFAULT = "/api/v1/safety-rules/system-default"
 HTTP_SAFETY_RULES_EFFECTIVE = "/api/v1/safety-rules/effective"
 HTTP_SAFETY_RULES_INTERNAL_DEFAULT = "/api/v1/safety-rules/internal/system-default"
 HTTP_SAFETY_RULES_INTERNAL_EFFECTIVE = "/api/v1/safety-rules/internal/effective"
+HTTP_SAFETY_RULES_INTERNAL_CATALOG = "/api/v1/safety-rules/internal/catalog"
 HTTP_REPORTING_INTERNAL_TELEMETRY = "/api/v1/statistics/internal/record-ai-performance"
 HTTP_REPORTING_INTERNAL_ACTIVE_MODEL = "/api/v1/ai-models/internal/active-version"
 
@@ -45,8 +54,26 @@ VIOLATION_NO_HELMET = "NO_HELMET"
 VIOLATION_NO_VEST = "NO_VEST"
 VIOLATION_RESTRICTED_AREA = "RESTRICTED_AREA"
 VIOLATION_NO_GLOVES = "NO_GLOVES"
+VIOLATION_NO_GOGGLES = "NO_GOGGLES"
 VIOLATION_NO_BOOTS = "NO_BOOTS"
 VIOLATION_NO_HARNESS = "NO_HARNESS"
+VIOLATION_PEOPLE_COUNT_LIMIT = "PEOPLE_COUNT_LIMIT"
+VIOLATION_FIRE_SMOKE = "FIRE_SMOKE"
+VIOLATION_FALL_DETECTED = "FALL_DETECTED"
+
+# ─── Rule Categories & AI Strategy Types (Phase 2/3 Dynamic Catalog) ─────────
+RULE_CATEGORY_PPE = "PPE"
+RULE_CATEGORY_ZONE = "ZONE"
+RULE_CATEGORY_HAZARD = "HAZARD"
+RULE_CATEGORY_BEHAVIOR = "BEHAVIOR"
+
+STRATEGY_PPE_BODY_REGION = "PPE_BODY_REGION"
+STRATEGY_POLYGON_ROI = "POLYGON_ROI"
+STRATEGY_STANDALONE_EVENT = "STANDALONE_EVENT"
+STRATEGY_POSE_BEHAVIOR = "POSE_BEHAVIOR"
+
+PRESENCE_MODE_ABSENCE = "ABSENCE"
+PRESENCE_MODE_PRESENCE = "PRESENCE"
 
 # ─── Severity Levels ──────────────────────────────────────────────────────────
 SEVERITY_CRITICAL = "CRITICAL"
@@ -82,3 +109,4 @@ DEFAULT_FRAME_HEIGHT = 1080
 
 # ─── Contract Version ─────────────────────────────────────────────────────────
 CONTRACT_VERSION = "2.1.0-PPE-STABLE"
+SCHEMA_VERSION = "3.0"

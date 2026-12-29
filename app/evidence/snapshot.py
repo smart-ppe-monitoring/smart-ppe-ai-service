@@ -114,9 +114,17 @@ def save_evidence(frame, detections, event, out_dir, raw_frame=None) -> Evidence
         snap = frame.copy()
         person = next((d for d in detections
                        if d.class_name == PERSON and d.track_id == event.person_track_id), None)
-        if person is not None:
-            label = VIOLATION_LABELS.get(event.violation_type, "VI PHAM")
-            _draw_violation_overlay(snap, person.bbox, label)
+        label = VIOLATION_LABELS.get(
+            event.violation_type,
+            f"VI PHAM: {str(event.violation_type).upper()}",
+        )
+        target_bbox = (
+            person.bbox
+            if person is not None
+            else getattr(event, "violation_bbox", None)
+        )
+        if target_bbox is not None:
+            _draw_violation_overlay(snap, target_bbox, label)
         out_path = Path(out_dir)
         out_path.mkdir(parents=True, exist_ok=True)
         ok, buf = cv2.imencode(".jpg", snap)

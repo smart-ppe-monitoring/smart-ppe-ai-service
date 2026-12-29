@@ -35,6 +35,7 @@ from app.live_engine import (
     get_evidence_owner,
     live_engine_manager,
 )
+from app.rules.catalog import EffectiveRuleConfig, rule_catalog_registry
 from app.video.stream_security import (
     _BLOCKED_STREAM_HOSTS,
     _CLOUD_METADATA_IPV6,
@@ -64,6 +65,48 @@ Fps = Annotated[float, Field(ge=1.0, le=60.0, allow_inf_nan=False)]
 ConfirmSeconds = Annotated[float, Field(ge=0.5, le=60.0, allow_inf_nan=False)]
 
 
+class LiveRuleScheduleInput(BaseModel):
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+    days_of_week: List[Annotated[int, Field(ge=0, le=6)]] = Field(default_factory=list, alias="daysOfWeek")
+    start_time: Annotated[str, StringConstraints(pattern=r"^\d{2}:\d{2}$")] = Field(alias="startTime")
+    end_time: Annotated[str, StringConstraints(pattern=r"^\d{2}:\d{2}$")] = Field(alias="endTime")
+    timezone: Annotated[str, StringConstraints(min_length=1, max_length=64)] = "Asia/Ho_Chi_Minh"
+
+
+class LiveRuleConfigInput(BaseModel):
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+    code: Annotated[str, StringConstraints(pattern=r"^[A-Za-z][A-Za-z0-9_]{1,63}$")]
+    enabled: Optional[bool] = None
+    confirmation_seconds: Optional[ConfirmSeconds] = Field(default=None, alias="confirmationSeconds")
+    cooldown_seconds: Optional[Annotated[float, Field(ge=1.0, le=3600.0, allow_inf_nan=False)]] = Field(
+        default=None, alias="cooldownSeconds"
+    )
+    min_confidence: Optional[Annotated[float, Field(ge=0.05, le=1.0, allow_inf_nan=False)]] = Field(
+        default=None, alias="minConfidence"
+    )
+    severity_override: Optional[Annotated[str, StringConstraints(pattern=r"^(LOW|MEDIUM|HIGH|CRITICAL)$")]] = Field(
+        default=None, alias="severityOverride"
+    )
+    schedules: Optional[List[LiveRuleScheduleInput]] = None
+    extra_params: Optional[dict[str, Any]] = Field(default=None, alias="extraParams")
+
+
+def parse_live_rule_configs_input(
+    items: Optional[List[LiveRuleConfigInput]],
+) -> Optional[List[EffectiveRuleConfig]]:
+    if items is None:
+        return None
+    out: List[EffectiveRuleConfig] = []
+    for item in items:
+        raw = item.model_dump(by_alias=True, exclude_none=True)
+        parsed = rule_catalog_registry.parse_effective_rule_item(raw)
+        if parsed is not None:
+            out.append(parsed)
+    return out
+
+
 class LiveStartRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -82,6 +125,7 @@ class LiveStartRequest(BaseModel):
     enable_no_vest: bool = True
     enable_restricted_area: bool = True
     enable_scene_cut: bool = True
+    rule_configs: Optional[List[LiveRuleConfigInput]] = None
 
 
 class LiveConfigUpdateRequest(BaseModel):
@@ -99,6 +143,7 @@ class LiveConfigUpdateRequest(BaseModel):
     confirmation_duration_restricted_s: Optional[ConfirmSeconds] = None
     cooldown_s: Optional[Annotated[float, Field(ge=1.0, le=3600.0, allow_inf_nan=False)]] = None
     confidence_threshold: Optional[Annotated[float, Field(ge=0.05, le=1.0, allow_inf_nan=False)]] = None
+    rule_configs: Optional[List[LiveRuleConfigInput]] = None
 
 
 def resolve_live_source(
@@ -605,7 +650,8 @@ def create_common_live_router(
         if not session:
             raise HTTPException(404, f"Không tìm thấy phiên phát cho camera {camera_id}")
         _assert_session_access(session, auth, enforce_auth)
-        session.update_config(
+        parsed_rule_configs = parse_live_rule_configs_input(req.rule_configs)
+        changed_codes = session.update_config(
             target_fps=req.target_fps,
             ai_fps=req.ai_fps,
             roi_polygons=req.roi_polygons,
@@ -618,12 +664,14 @@ def create_common_live_router(
             confirmation_duration_restricted_s=req.confirmation_duration_restricted_s,
             cooldown_s=req.cooldown_s,
             confidence_threshold=req.confidence_threshold,
+            rule_configs=parsed_rule_configs,
         )
         return {
             "status": "updated",
             "camera_id": camera_id,
             "target_fps": session.target_fps,
             "ai_fps": session.ai_fps,
+            "selective_reset_rules": sorted(changed_codes) if isinstance(changed_codes, set) else [],
         }
 
     if include_snapshot:

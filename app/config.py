@@ -146,6 +146,19 @@ LIVE_MAX_SESSIONS_DEFAULT: int = max(1, int(os.getenv("LIVE_MAX_SESSIONS", "16")
 AI_AUTO_SYNC_ENABLED: bool = os.getenv("AI_AUTO_SYNC_ENABLED", "true").strip().lower() in ("1", "true", "yes")
 AI_CAMERA_SYNC_INTERVAL_S: float = max(5.0, float(os.getenv("AI_CAMERA_SYNC_INTERVAL_S", "15")))
 AI_MODEL_POLL_INTERVAL_S: float = max(5.0, float(os.getenv("AI_MODEL_POLL_INTERVAL_S", "60")))
+AI_CATALOG_POLL_INTERVAL_S: float = max(15.0, float(os.getenv("AI_CATALOG_POLL_INTERVAL_S", "300")))
+AI_HOT_RELOAD_REDIS_ENABLED: bool = os.getenv(
+    "AI_HOT_RELOAD_REDIS_ENABLED",
+    "true" if REDIS_ENABLED else "false",
+).strip().lower() in ("1", "true", "yes")
+AI_HOT_RELOAD_KAFKA_ENABLED: bool = os.getenv(
+    "AI_HOT_RELOAD_KAFKA_ENABLED",
+    "false",
+).strip().lower() in ("1", "true", "yes")
+AI_HOT_RELOAD_KAFKA_GROUP_ID: str = (
+    os.getenv("AI_HOT_RELOAD_KAFKA_GROUP_ID", "ppe-ai-hot-reload-group").strip()
+    or "ppe-ai-hot-reload-group"
+)
 AI_TELEMETRY_ENABLED: bool = os.getenv("AI_TELEMETRY_ENABLED", "true").strip().lower() in ("1", "true", "yes")
 AI_TELEMETRY_PUSH_INTERVAL_S: float = max(
     5.0,

@@ -16,6 +16,7 @@ from app.constants import (
     HTTP_REPORTING_INTERNAL_TELEMETRY,
     HTTP_SAFETY_RULES_DEFAULT,
     HTTP_SAFETY_RULES_EFFECTIVE,
+    HTTP_SAFETY_RULES_INTERNAL_CATALOG,
     HTTP_SAFETY_RULES_INTERNAL_DEFAULT,
     HTTP_SAFETY_RULES_INTERNAL_EFFECTIVE,
     DEFAULT_CONFIDENCE_THRESHOLD,
@@ -24,6 +25,7 @@ from app.constants import (
     DEFAULT_CONFIRMATION_DURATION_VEST_S,
     DEFAULT_COOLDOWN_DURATION_S,
 )
+from app.rules.catalog import EffectiveRuleConfig, rule_catalog_registry
 
 logger = logging.getLogger(__name__)
 
@@ -60,6 +62,11 @@ class SafetyRulesConfig:
         vest_confirmation_s: Optional[float] = None,
         restricted_areas: Optional[list[dict[str, Any]]] = None,
         restricted_area_confirmation_s: Optional[float] = None,
+        rule_configs: Optional[list[EffectiveRuleConfig]] = None,
+        config_version: int = 1,
+        zone_id: Optional[str] = None,
+        model_version_id: Optional[str] = None,
+        model_capabilities: Optional[dict[str, Any]] = None,
     ):
         resolved_helmet = (
             helmet_confirmation_s
@@ -90,9 +97,28 @@ class SafetyRulesConfig:
         self.enable_no_vest = enable_no_vest
         self.enable_restricted_area = enable_restricted_area
         self.model_path = model_path
+        self.model_version_id = model_version_id
+        self.model_capabilities = (
+            dict(model_capabilities) if isinstance(model_capabilities, dict) else None
+        )
+        self.config_version = int(config_version or 1)
+        self.zone_id = str(zone_id) if zone_id else None
         self.restricted_areas = [
             area for area in (restricted_areas or []) if isinstance(area, dict)
         ]
+        if rule_configs is not None:
+            self.rule_configs: list[EffectiveRuleConfig] = list(rule_configs)
+        else:
+            self.rule_configs = rule_catalog_registry.build_effective_rules_from_legacy(
+                enable_no_helmet=enable_no_helmet,
+                enable_no_vest=enable_no_vest,
+                enable_restricted_area=enable_restricted_area,
+                helmet_confirmation_s=self.helmet_confirmation_s,
+                vest_confirmation_s=self.vest_confirmation_s,
+                restricted_confirmation_s=self.restricted_area_confirmation_s,
+                cooldown_s=float(self.cooldown_s),
+                confidence_threshold=self.confidence,
+            )
 
 
 _FALLBACK = SafetyRulesConfig(
@@ -148,11 +174,22 @@ def _parse_safety_rules_payload(data: dict) -> SafetyRulesConfig:
     rules_dict: dict = raw_rules if isinstance(raw_rules, dict) else {}
     raw_model_version = data.get("modelVersion")
     model_version: dict = raw_model_version if isinstance(raw_model_version, dict) else {}
+
+    raw_model_path = model_version.get("modelPath")
     model_path = (
-        model_version.get("modelPath")
+        str(raw_model_path).strip()
+        if isinstance(raw_model_path, str) and raw_model_path.strip()
+        else None
+    )
+    raw_mv_id = (
+        model_version.get("id")
         or data.get("modelVersionId")
         or rules_dict.get("modelVersionId")
     )
+    model_version_id = str(raw_mv_id).strip() if isinstance(raw_mv_id, str) and raw_mv_id.strip() else None
+    raw_caps = model_version.get("capabilities")
+    model_capabilities = dict(raw_caps) if isinstance(raw_caps, dict) else None
+
     raw_helmet = data.get("helmetConfirmationDuration")
     if raw_helmet is None:
         raw_helmet = data.get("confirmationDuration")
@@ -174,6 +211,26 @@ def _parse_safety_rules_payload(data: dict) -> SafetyRulesConfig:
         else []
     )
 
+    parsed_rule_configs: Optional[list[EffectiveRuleConfig]] = None
+    raw_rule_configs = data.get("ruleConfigs")
+    if isinstance(raw_rule_configs, list) and len(raw_rule_configs) > 0:
+        parsed_list: list[EffectiveRuleConfig] = []
+        for item in raw_rule_configs:
+            parsed_item = rule_catalog_registry.parse_effective_rule_item(item)
+            if parsed_item is not None:
+                parsed_list.append(parsed_item)
+        if parsed_list:
+            parsed_rule_configs = parsed_list
+
+    raw_config_version = data.get("configVersion", 1)
+    try:
+        config_version = int(raw_config_version)
+    except (TypeError, ValueError):
+        config_version = 1
+
+    raw_zone_id = data.get("zoneId")
+    zone_id = str(raw_zone_id).strip() if isinstance(raw_zone_id, str) and raw_zone_id.strip() else None
+
     return SafetyRulesConfig(
         confidence=float(data.get("confidenceThreshold", DEFAULT_CONFIDENCE_THRESHOLD)),
         helmet_confirmation_s=float(raw_helmet),
@@ -184,8 +241,50 @@ def _parse_safety_rules_payload(data: dict) -> SafetyRulesConfig:
         enable_no_vest=bool(data.get("enableNoVest", rules_dict.get("enableNoVest", True))),
         enable_restricted_area=bool(data.get("enableRestrictedArea", rules_dict.get("enableRestrictedArea", False))),
         model_path=model_path,
+        model_version_id=model_version_id,
+        model_capabilities=model_capabilities,
         restricted_areas=restricted_areas,
+        rule_configs=parsed_rule_configs,
+        config_version=config_version,
+        zone_id=zone_id,
     )
+
+
+def fetch_rule_catalog_sync(include_archived: bool = False) -> Optional[list[dict[str, Any]]]:
+    """GET {SITE_SERVICE_URL}/api/v1/safety-rules/internal/catalog qua M2M internal token."""
+    base_url = getattr(config, "SITE_SERVICE_URL", "http://localhost:8891").rstrip("/")
+    url = f"{base_url}{HTTP_SAFETY_RULES_INTERNAL_CATALOG}"
+    params = {"includeArchived": "true"} if include_archived else {}
+    try:
+        resp = _sync_request("GET", url, params=params, headers=_get_internal_m2m_headers(), timeout=3.0)
+        resp.raise_for_status()
+        payload = resp.json()
+        data = payload.get("data") if isinstance(payload, dict) else payload
+        if isinstance(data, list):
+            return [item for item in data if isinstance(item, dict)]
+        return None
+    except Exception as exc:
+        logger.debug("Sync rule catalog fetch skipped: %s", mask_source(str(exc)))
+        return None
+
+
+async def fetch_rule_catalog(include_archived: bool = False) -> Optional[list[dict[str, Any]]]:
+    """Async GET {SITE_SERVICE_URL}/api/v1/safety-rules/internal/catalog."""
+    base_url = getattr(config, "SITE_SERVICE_URL", "http://localhost:8891").rstrip("/")
+    url = f"{base_url}{HTTP_SAFETY_RULES_INTERNAL_CATALOG}"
+    params = {"includeArchived": "true"} if include_archived else {}
+    try:
+        async with httpx.AsyncClient(timeout=3.0) as client:
+            resp = await client.get(url, params=params, headers=_get_internal_m2m_headers())
+            resp.raise_for_status()
+            payload = resp.json()
+            data = payload.get("data") if isinstance(payload, dict) else payload
+            if isinstance(data, list):
+                return [item for item in data if isinstance(item, dict)]
+            return None
+    except Exception as exc:
+        logger.debug("Async rule catalog fetch skipped: %s", mask_source(str(exc)))
+        return None
 
 
 async def fetch_system_default_rules() -> SafetyRulesConfig:

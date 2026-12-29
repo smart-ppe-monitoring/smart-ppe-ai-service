@@ -11,6 +11,7 @@ from app.constants import (
     CONTRACT_VERSION,
     DEFAULT_FRAME_WIDTH,
     DEFAULT_FRAME_HEIGHT,
+    SCHEMA_VERSION,
     SEVERITY_HIGH,
 )
 
@@ -94,6 +95,19 @@ class EventMetadata(BaseModel):
     cooldownDurationMs: int
     model: str = ""
     contractVersion: str = CONTRACT_VERSION
+    schemaVersion: str = SCHEMA_VERSION
+    modelVersionId: Optional[str] = None
+    zoneId: Optional[str] = None
+    ruleCategory: Optional[str] = None
+
+    @model_serializer(mode="wrap")
+    def serialize_model(self, handler):
+        res = handler(self)
+        if isinstance(res, dict):
+            for opt_key in ("modelVersionId", "zoneId", "ruleCategory"):
+                if res.get(opt_key) is None:
+                    res.pop(opt_key, None)
+        return res
 
 
 class ViolationEvent(BaseModel):

@@ -45,6 +45,8 @@ from app.constants import (
 from app.detection.adapter import PERSON, filter_detections_by_confidence
 from app.detection.detector import Detector, DetectorError, compute_inference_conf
 from app.association.associator import associate
+from app.rules.catalog import EffectiveRuleConfig, normalize_rule_code, rule_catalog_registry
+from app.rules.engine import default_rule_engine
 from app.rules.safety import PersonState, evaluate as evaluate_safety, is_inside_roi
 from app.rules.confirmation import ViolationConfirmation
 from app.rules.deduplication import ViolationDeduplicator, ViolationEvent as DedupEvent
@@ -287,6 +289,20 @@ def _normalize_model_path(raw: Optional[str]) -> str:
         return val
 
 
+def _compute_changed_rule_codes(
+    old_rules: List[EffectiveRuleConfig],
+    new_rules: List[EffectiveRuleConfig],
+) -> set[str]:
+    """So sánh 2 mảng EffectiveRuleConfig và trả về đúng các `code` có thay đổi nhạy cảm."""
+    old_map = {r.code: r.fingerprint() for r in old_rules}
+    new_map = {r.code: r.fingerprint() for r in new_rules}
+    changed: set[str] = set()
+    for code in set(old_map.keys()) | set(new_map.keys()):
+        if old_map.get(code) != new_map.get(code):
+            changed.add(code)
+    return changed
+
+
 class LiveStreamSession:
     """Phiên xử lý và phát luồng video trực tiếp với AI (YOLO + ByteTrack + Rules)."""
 
@@ -295,9 +311,12 @@ class LiveStreamSession:
         camera_id: str,
         source: Any,
         site_id: Optional[str] = None,
+        zone_id: Optional[str] = None,
         camera_uuid: Optional[str] = None,
         model_path: Optional[str] = None,
         model_version_id: Optional[str] = None,
+        model_override: bool = False,
+        model_capabilities: Optional[Dict[str, Any]] = None,
         target_fps: float = 25.0,
         ai_fps: float = 15.0,
         roi_polygons: Optional[List[Any]] = None,
@@ -309,6 +328,8 @@ class LiveStreamSession:
         enable_no_helmet: bool = True,
         enable_no_vest: bool = True,
         enable_restricted_area: bool = True,
+        rule_configs: Optional[List[EffectiveRuleConfig]] = None,
+        config_version: int = 1,
         enable_scene_cut: bool = True,
         draw_hud: bool = True,
         dispatch_enabled: bool = True,
@@ -326,12 +347,19 @@ class LiveStreamSession:
         self.trusted_internal_media: bool = bool(trusted_internal_media)
         # site_id mặc định lấy từ cấu hình service (không tin dữ liệu client)
         self.site_id = _validate_safe_id(site_id if site_id is not None else config.SITE_CODE, "site_id")
+        self.zone_id: Optional[str] = (
+            str(zone_id) if zone_id and UUID_RE.match(str(zone_id)) else (str(zone_id) if zone_id else None)
+        )
         self.camera_uuid = _validate_safe_id(camera_uuid, "camera_uuid") if camera_uuid else None
         self.model_path = model_path or config.YOLO_MODEL_PATH
         self.model_version_id: Optional[str] = (
             str(model_version_id)
             if model_version_id and UUID_RE.match(str(model_version_id))
             else None
+        )
+        self.model_override: bool = bool(model_override)
+        self.model_capabilities: Optional[Dict[str, Any]] = (
+            dict(model_capabilities) if isinstance(model_capabilities, dict) else None
         )
         self.target_fps = max(1.0, min(60.0, float(target_fps)))
         self.ai_fps = max(1.0, min(self.target_fps, float(ai_fps)))
@@ -358,6 +386,21 @@ class LiveStreamSession:
         self.enable_no_helmet = bool(enable_no_helmet)
         self.enable_no_vest = bool(enable_no_vest)
         self.enable_restricted_area = bool(enable_restricted_area)
+        self.config_version: int = max(1, int(config_version or 1))
+        if rule_configs is not None and len(rule_configs) > 0:
+            self.rule_configs: List[EffectiveRuleConfig] = list(rule_configs)
+            self._sync_legacy_flags_from_rule_configs()
+        else:
+            self.rule_configs = rule_catalog_registry.build_effective_rules_from_legacy(
+                enable_no_helmet=self.enable_no_helmet,
+                enable_no_vest=self.enable_no_vest,
+                enable_restricted_area=self.enable_restricted_area,
+                helmet_confirmation_s=self.confirmation_duration_s,
+                vest_confirmation_s=self.confirmation_duration_vest_s,
+                restricted_confirmation_s=self.confirmation_duration_restricted_s,
+                cooldown_s=self.cooldown_s,
+                confidence_threshold=self.confidence_threshold,
+            )
         self.enable_scene_cut = bool(enable_scene_cut)
         self.draw_hud = bool(draw_hud)
         # Cho phép upload MinIO + bắn sự kiện tới Incident Service (tắt cho môi trường test)
@@ -389,6 +432,7 @@ class LiveStreamSession:
         self._ai_cond = threading.Condition(self._ai_lock)
         self._pending_ai_item: Optional[Tuple[int, np.ndarray, float]] = None
         self._pending_ai_reset: bool = False
+        self._pending_rule_resets: set[str] = set()
         self._ai_done = False
 
         # Bộ ổn định track_id qua các nhịp sampling AI để tránh đứt chuỗi xác nhận vi phạm
@@ -451,6 +495,77 @@ class LiveStreamSession:
             max(MIN_CONFIRMATION_DURATION_S, float(value)) if value is not None else None
         )
 
+    def _sync_legacy_flags_from_rule_configs(self) -> None:
+        """Đồng bộ các trường phẳng lõi từ self.rule_configs để tương thích ngược với API/UI cũ."""
+        by_code = {r.code: r for r in self.rule_configs}
+        r_helmet = by_code.get(VIOLATION_NO_HELMET)
+        r_vest = by_code.get(VIOLATION_NO_VEST)
+        r_restricted = by_code.get(VIOLATION_RESTRICTED_AREA)
+        if r_helmet is not None:
+            self.enable_no_helmet = bool(r_helmet.enabled)
+            self.confirmation_duration_s = max(MIN_CONFIRMATION_DURATION_S, float(r_helmet.confirmation_seconds))
+            self.cooldown_s = max(1.0, float(r_helmet.cooldown_seconds))
+            self.confidence_threshold = max(0.05, min(1.0, float(r_helmet.min_confidence)))
+        if r_vest is not None:
+            self.enable_no_vest = bool(r_vest.enabled)
+            self.confirmation_duration_vest_s = max(MIN_CONFIRMATION_DURATION_S, float(r_vest.confirmation_seconds))
+        if r_restricted is not None:
+            self.enable_restricted_area = bool(r_restricted.enabled)
+            self.confirmation_duration_restricted_s = max(
+                MIN_CONFIRMATION_DURATION_S, float(r_restricted.confirmation_seconds)
+            )
+
+    def _sync_rule_configs_from_legacy_flags(
+        self,
+        *,
+        enable_no_helmet: Optional[bool] = None,
+        enable_no_vest: Optional[bool] = None,
+        enable_restricted_area: Optional[bool] = None,
+        confirmation_duration_s: Optional[float] = None,
+        confirmation_duration_vest_s: Optional[float] = None,
+        confirmation_duration_restricted_s: Optional[float] = None,
+        cooldown_s: Optional[float] = None,
+        confidence_threshold: Optional[float] = None,
+    ) -> None:
+        """Đồng bộ ngược thay đổi từ tham số phẳng cũ vào mảng self.rule_configs."""
+        by_code = {r.code: r for r in self.rule_configs}
+        # Bảo đảm 3 quy tắc lõi luôn tồn tại
+        for core_code in (VIOLATION_NO_HELMET, VIOLATION_NO_VEST, VIOLATION_RESTRICTED_AREA):
+            if core_code not in by_code:
+                parsed = rule_catalog_registry.parse_effective_rule_item({"code": core_code})
+                if parsed is not None:
+                    self.rule_configs.append(parsed)
+                    by_code[core_code] = parsed
+
+        if enable_no_helmet is not None and VIOLATION_NO_HELMET in by_code:
+            by_code[VIOLATION_NO_HELMET].enabled = bool(enable_no_helmet)
+        if enable_no_vest is not None and VIOLATION_NO_VEST in by_code:
+            by_code[VIOLATION_NO_VEST].enabled = bool(enable_no_vest)
+        if enable_restricted_area is not None and VIOLATION_RESTRICTED_AREA in by_code:
+            by_code[VIOLATION_RESTRICTED_AREA].enabled = bool(enable_restricted_area)
+
+        if confirmation_duration_s is not None and VIOLATION_NO_HELMET in by_code:
+            by_code[VIOLATION_NO_HELMET].confirmation_seconds = self.confirmation_duration_s
+            if (
+                confirmation_duration_restricted_s is None
+                and self._confirmation_duration_restricted_override is None
+                and VIOLATION_RESTRICTED_AREA in by_code
+            ):
+                by_code[VIOLATION_RESTRICTED_AREA].confirmation_seconds = self.confirmation_duration_s
+        if confirmation_duration_vest_s is not None and VIOLATION_NO_VEST in by_code:
+            by_code[VIOLATION_NO_VEST].confirmation_seconds = self.confirmation_duration_vest_s
+        if confirmation_duration_restricted_s is not None and VIOLATION_RESTRICTED_AREA in by_code:
+            by_code[VIOLATION_RESTRICTED_AREA].confirmation_seconds = self.confirmation_duration_restricted_s
+
+        if cooldown_s is not None:
+            for core_code in (VIOLATION_NO_HELMET, VIOLATION_NO_VEST, VIOLATION_RESTRICTED_AREA):
+                if core_code in by_code:
+                    by_code[core_code].cooldown_seconds = self.cooldown_s
+        if confidence_threshold is not None:
+            for core_code in (VIOLATION_NO_HELMET, VIOLATION_NO_VEST, VIOLATION_RESTRICTED_AREA):
+                if core_code in by_code:
+                    by_code[core_code].min_confidence = self.confidence_threshold
+
     def update_config(
         self,
         target_fps: Optional[float] = None,
@@ -468,9 +583,43 @@ class LiveStreamSession:
         dispatch_enabled: Optional[bool] = None,
         auto_reconnect: Optional[bool] = None,
         loop_on_eof: Optional[bool] = None,
-    ):
-        """Cập nhật nóng (hot-update) cấu hình trong khi luồng đang phát."""
+        rule_configs: Optional[List[EffectiveRuleConfig]] = None,
+        config_version: Optional[int] = None,
+        zone_id: Optional[str] = None,
+        model_override: Optional[bool] = None,
+        model_capabilities: Optional[Dict[str, Any]] = None,
+    ) -> set[str]:
+        """Cập nhật nóng (hot-update) cấu hình trong khi luồng đang phát.
+
+        Trả về tập các mã quy tắc có thay đổi đã được xếp hàng reset chọn lọc trên `ViolationConfirmation`.
+        """
+        changed_codes: set[str] = set()
         with self._lock:
+            old_rules = [
+                EffectiveRuleConfig(
+                    code=r.code,
+                    category=r.category,
+                    display_name_vi=r.display_name_vi,
+                    display_name_en=r.display_name_en,
+                    color_hex=r.color_hex,
+                    ai_strategy_type=r.ai_strategy_type,
+                    ai_rule_metadata=dict(r.ai_rule_metadata),
+                    enabled=r.enabled,
+                    confirmation_seconds=r.confirmation_seconds,
+                    cooldown_seconds=r.cooldown_seconds,
+                    min_confidence=r.min_confidence,
+                    grace_seconds=r.grace_seconds,
+                    effective_severity=r.effective_severity,
+                    schedules=list(r.schedules),
+                    extra_params=dict(r.extra_params),
+                    model_supported=r.model_supported,
+                    effective_source=r.effective_source,
+                    is_archived=r.is_archived,
+                    sort_order=r.sort_order,
+                )
+                for r in self.rule_configs
+            ]
+
             if target_fps is not None:
                 self.target_fps = max(1.0, min(60.0, float(target_fps)))
                 self.metrics["target_fps"] = self.target_fps
@@ -482,42 +631,80 @@ class LiveStreamSession:
                 self.metrics["ai_fps"] = self.ai_fps
             if roi_polygons is not None:
                 self.roi_polygons = _validate_roi_polygons(roi_polygons)
-            if enable_no_helmet is not None:
-                self.enable_no_helmet = bool(enable_no_helmet)
-            if enable_no_vest is not None:
-                self.enable_no_vest = bool(enable_no_vest)
-            if enable_restricted_area is not None:
-                self.enable_restricted_area = bool(enable_restricted_area)
+            if zone_id is not None:
+                self.zone_id = str(zone_id) if zone_id else None
+            if model_override is not None:
+                self.model_override = bool(model_override)
+            if model_capabilities is not None:
+                self.model_capabilities = dict(model_capabilities)
+            if config_version is not None:
+                self.config_version = max(1, int(config_version))
+
+            if rule_configs is not None:
+                self.rule_configs = list(rule_configs)
+                self._sync_legacy_flags_from_rule_configs()
+            else:
+                if enable_no_helmet is not None:
+                    self.enable_no_helmet = bool(enable_no_helmet)
+                if enable_no_vest is not None:
+                    self.enable_no_vest = bool(enable_no_vest)
+                if enable_restricted_area is not None:
+                    self.enable_restricted_area = bool(enable_restricted_area)
+                if confirmation_duration_s is not None:
+                    self.confirmation_duration_s = max(MIN_CONFIRMATION_DURATION_S, float(confirmation_duration_s))
+                if confirmation_duration_vest_s is not None:
+                    self.confirmation_duration_vest_s = max(MIN_CONFIRMATION_DURATION_S, float(confirmation_duration_vest_s))
+                if confirmation_duration_restricted_s is not None:
+                    self.confirmation_duration_restricted_s = confirmation_duration_restricted_s
+                if cooldown_s is not None:
+                    self.cooldown_s = max(1.0, float(cooldown_s))
+                if confidence_threshold is not None:
+                    self.confidence_threshold = max(0.05, min(1.0, float(confidence_threshold)))
+                self._sync_rule_configs_from_legacy_flags(
+                    enable_no_helmet=enable_no_helmet,
+                    enable_no_vest=enable_no_vest,
+                    enable_restricted_area=enable_restricted_area,
+                    confirmation_duration_s=confirmation_duration_s,
+                    confirmation_duration_vest_s=confirmation_duration_vest_s,
+                    confirmation_duration_restricted_s=confirmation_duration_restricted_s,
+                    cooldown_s=cooldown_s,
+                    confidence_threshold=confidence_threshold,
+                )
+
             if enable_scene_cut is not None:
                 self.enable_scene_cut = bool(enable_scene_cut)
-            if confirmation_duration_s is not None:
-                self.confirmation_duration_s = max(MIN_CONFIRMATION_DURATION_S, float(confirmation_duration_s))
-            if confirmation_duration_vest_s is not None:
-                self.confirmation_duration_vest_s = max(MIN_CONFIRMATION_DURATION_S, float(confirmation_duration_vest_s))
-            if confirmation_duration_restricted_s is not None:
-                self.confirmation_duration_restricted_s = confirmation_duration_restricted_s
-            if cooldown_s is not None:
-                self.cooldown_s = max(1.0, float(cooldown_s))
-            if confidence_threshold is not None:
-                self.confidence_threshold = max(0.05, min(1.0, float(confidence_threshold)))
             if dispatch_enabled is not None:
                 self.dispatch_enabled = bool(dispatch_enabled)
             if auto_reconnect is not None:
                 self.auto_reconnect = bool(auto_reconnect)
             if loop_on_eof is not None:
                 self.loop_on_eof = bool(loop_on_eof)
+
+            changed_codes = _compute_changed_rule_codes(old_rules, self.rule_configs)
+
+        if changed_codes:
+            with self._ai_lock:
+                self._pending_rule_resets.update(changed_codes)
+                self._ai_cond.notify()
+
         logger.info(
-            "[%s] Config updated: target_fps=%.1f, ai_fps=%.1f, conf=%.2f, cooldown=%.1fs, helmet=%s, vest=%s, restricted=%s, scene_cut=%s",
-            self.camera_id, self.target_fps, self.ai_fps,
+            "[%s] Config updated (v%d, selective_reset=%s): target_fps=%.1f, ai_fps=%.1f, conf=%.2f, cooldown=%.1fs, helmet=%s, vest=%s, restricted=%s, rules=%d",
+            self.camera_id, self.config_version, sorted(changed_codes),
+            self.target_fps, self.ai_fps,
             self.confidence_threshold, self.cooldown_s,
-            self.enable_no_helmet, self.enable_no_vest, self.enable_restricted_area, self.enable_scene_cut
+            self.enable_no_helmet, self.enable_no_vest, self.enable_restricted_area,
+            len(self.rule_configs),
         )
+        return changed_codes
 
     def get_active_config(self) -> Dict[str, Any]:
         """Trả về cấu hình đang áp dụng thực tế của phiên (thread-safe)."""
         with self._lock:
             return {
                 "model_path": self.model_path,
+                "model_override": self.model_override,
+                "zone_id": self.zone_id,
+                "config_version": self.config_version,
                 "target_fps": self.target_fps,
                 "ai_fps": self.ai_fps,
                 "confidence_threshold": self.confidence_threshold,
@@ -529,6 +716,7 @@ class LiveStreamSession:
                 "enable_no_vest": self.enable_no_vest,
                 "enable_restricted_area": self.enable_restricted_area,
                 "enable_scene_cut": self.enable_scene_cut,
+                "rule_configs": [r.to_summary_dict() for r in self.rule_configs],
             }
 
     def get_stats_snapshot(self) -> Dict[str, Any]:
@@ -707,6 +895,9 @@ class LiveStreamSession:
                         frame_w,
                         frame_h,
                     )
+                    with self._lock:
+                        active_rules_ev = default_rule_engine.get_active_rules(self.rule_configs)
+                        enabled_cls_ev = default_rule_engine.build_enabled_classes(active_rules_ev)
                     draw_detections(
                         annotated_frame,
                         detections_copy,
@@ -714,6 +905,7 @@ class LiveStreamSession:
                         roi_polygons=pixel_roi,
                         enable_no_helmet=self.enable_no_helmet,
                         enable_no_vest=self.enable_no_vest,
+                        enabled_classes=enabled_cls_ev,
                     )
                 except Exception:
                     annotated_frame = frame_copy
@@ -908,11 +1100,22 @@ class LiveStreamSession:
                 if self.camera_uuid and UUID_RE.match(self.camera_uuid)
                 else (self.camera_id if UUID_RE.match(self.camera_id) else None)
             )
-            if cooldown_s is None:
-                with self._lock:
-                    effective_cooldown_s = float(self.cooldown_s)
-            else:
-                effective_cooldown_s = float(cooldown_s)
+            with self._lock:
+                rule_cfg_match = next(
+                    (r for r in self.rule_configs if r.code == normalize_rule_code(ev.violation_type)),
+                    None,
+                )
+                effective_cooldown_s = (
+                    float(cooldown_s)
+                    if cooldown_s is not None
+                    else (
+                        float(rule_cfg_match.cooldown_seconds)
+                        if rule_cfg_match is not None
+                        else float(self.cooldown_s)
+                    )
+                )
+                mv_id_snap = self.model_version_id
+                zone_id_snap = self.zone_id if (self.zone_id and UUID_RE.match(self.zone_id)) else None
 
             contract_event = _build_violation_event(
                 ev=ev,
@@ -934,6 +1137,9 @@ class LiveStreamSession:
                 reference_checksum=ref_checksum,
                 raw_checksum=raw_checksum,
                 cooldown_s=effective_cooldown_s,
+                model_version_id=mv_id_snap,
+                zone_id=zone_id_snap,
+                rule_config=rule_cfg_match,
             )
 
             # 5. Dispatch Kafka / HTTP / Offline Buffer
@@ -1022,6 +1228,9 @@ class LiveStreamSession:
             counts_parts.append(f"Helmets: {self._last_counts.get('helmet', 0)}")
         if self.enable_no_vest:
             counts_parts.append(f"Vests: {self._last_counts.get('safety_vest', 0)}")
+        for extra_cls, extra_cnt in self._last_counts.items():
+            if extra_cls not in ("person", "helmet", "safety_vest") and extra_cnt > 0:
+                counts_parts.append(f"{extra_cls}: {extra_cnt}")
         counts_text = " | ".join(counts_parts)
         hud_bar_w = min(w - 20, 520)
         cv2.rectangle(frame, (10, 10), (10 + hud_bar_w, 75), (20, 20, 20), -1)
@@ -1044,6 +1253,13 @@ class LiveStreamSession:
         """Thực thi 1 bước suy luận AI (YOLO + Association + Safety Rules + Confirmation + Evidence)."""
         frame_h, frame_w = frame.shape[:2]
 
+        # Áp dụng selective reset nếu vừa có hot-reload quy tắc (chỉ xóa streak của rule thay đổi)
+        with self._ai_lock:
+            pending_resets = set(self._pending_rule_resets)
+            self._pending_rule_resets.clear()
+        if pending_resets:
+            confirmation.reset_rules(pending_resets)
+
         # Snapshot cấu hình nhất quán cho toàn bộ 1 bước AI (tránh race giữa update_config & dispatch)
         with self._lock:
             conf_snap = float(self.confidence_threshold)
@@ -1051,18 +1267,22 @@ class LiveStreamSession:
             confirm_helmet_snap = float(self.confirmation_duration_s)
             confirm_vest_snap = float(self.confirmation_duration_vest_s)
             confirm_restricted_snap = float(self.confirmation_duration_restricted_s)
-            enable_no_helmet_snap = bool(self.enable_no_helmet)
-            enable_no_vest_snap = bool(self.enable_no_vest)
-            enable_restricted_area_snap = bool(self.enable_restricted_area)
             roi_snap = list(self.roi_polygons)
+            rules_snap = list(self.rule_configs)
 
-        # Đồng bộ nóng ngưỡng tin cậy nền (hạ theo ngưỡng person/lớp thấp nhất) & cooldown
+        active_rules = default_rule_engine.get_active_rules(rules_snap)
+        class_conf_map = default_rule_engine.build_class_conf_map(active_rules)
+        ppe_specs = default_rule_engine.build_ppe_specs(active_rules)
+
+        # Đồng bộ nóng ngưỡng tin cậy nền (hạ theo ngưỡng person/lớp thấp nhất) & per-rule cooldown
         if hasattr(detector, "conf"):
             detector.conf = compute_inference_conf(
                 conf_snap,
                 config.PERSON_CONFIDENCE_THRESHOLD,
+                class_conf_map or None,
             )
         dedup.cooldown_s = cooldown_snap
+        dedup.cooldown_map = {r.code: r.cooldown_seconds for r in rules_snap}
 
         # Bước 2a: Detection + Tracking (YOLO + ByteTrack) rồi lọc ngưỡng riêng theo lớp
         t_infer_start = time.perf_counter()
@@ -1070,38 +1290,44 @@ class LiveStreamSession:
         detections = filter_detections_by_confidence(
             raw_detections,
             default_conf=conf_snap,
+            class_conf_map=class_conf_map or None,
             person_conf=config.PERSON_CONFIDENCE_THRESHOLD,
         )
         t_infer_end = time.perf_counter()
         infer_ms = (t_infer_end - t_infer_start) * 1000.0
 
-        # Bước 2b: Ổn định track_id & PPE Association & Safety Rules
+        # Bước 2b: Ổn định track_id & PPE Association (động theo vùng cơ thể) & Strategy RuleEngine
         t_rule_start = time.perf_counter()
         self._stabilize_person_tracks(detections, t_frame_s)
-        associations = associate(detections)
+        associations = associate(detections, ppe_specs=ppe_specs or None)
         pixel_roi = resolve_roi_polygons_for_frame(roi_snap, frame_w, frame_h)
         person_states = evaluate_safety(
             detections=detections,
             associations=associations,
             frame_w=frame_w,
             frame_h=frame_h,
-            enable_no_helmet=enable_no_helmet_snap,
-            enable_no_vest=enable_no_vest_snap,
             roi_polygons=pixel_roi,
-            enable_restricted_area=enable_restricted_area_snap,
+            rule_configs=rules_snap,
         )
 
-        # Đồng bộ ngưỡng thời gian xác nhận nếu người dùng cập nhật nóng
+        # Đồng bộ ngưỡng thời gian xác nhận & grace period cho mọi rule (lõi + mở rộng)
         confirmation.duration_s = confirm_helmet_snap
-        confirmation.duration_map = {
+        next_duration_map: Dict[str, float] = {
             VIOLATION_NO_HELMET: confirm_helmet_snap,
             VIOLATION_NO_VEST: confirm_vest_snap,
             VIOLATION_RESTRICTED_AREA: confirm_restricted_snap,
         }
+        next_grace_map: Dict[str, float] = {}
+        for rc in rules_snap:
+            next_duration_map[rc.code] = rc.confirmation_seconds
+            if rc.grace_seconds is not None:
+                next_grace_map[rc.code] = rc.grace_seconds
+        confirmation.duration_map = next_duration_map
+        confirmation.grace_period_map = next_grace_map
 
         # Bảo vệ chuỗi vi phạm & ảnh đối chứng trước hiện tượng che khuất/nhấp nháy ngắn (<1.5s)
         present_pids = {s.person_track_id for s in person_states}
-        active_streak_pids = {key[0] for key in confirmation._streaks.keys()}
+        active_streak_pids = {key[0] for key in confirmation._streaks.keys() if key[0] >= 0}
         person_states_for_conf = list(person_states)
         for pid in active_streak_pids - present_pids:
             dt_miss = t_frame_s - self._track_last_seen.get(pid, -999.0)
@@ -1114,11 +1340,10 @@ class LiveStreamSession:
         t_rule_end = time.perf_counter()
         rule_ms = (t_rule_end - t_rule_start) * 1000.0
 
-        # Đếm số lượng
-        counts = {"person": 0, "helmet": 0, "safety_vest": 0}
+        # Đếm số lượng động theo mọi lớp phát hiện (luôn giữ sẵn 3 khóa lõi)
+        counts: Dict[str, int] = {"person": 0, "helmet": 0, "safety_vest": 0}
         for d in detections:
-            if d.class_name in counts:
-                counts[d.class_name] += 1
+            counts[d.class_name] = counts.get(d.class_name, 0) + 1
 
         # Lưu cache cho luồng hiển thị 25 FPS
         with self._lock:
@@ -1158,10 +1383,11 @@ class LiveStreamSession:
             frame_snap = frame.copy()
             dets_snap = list(detections)
             states_snap = list(person_states)
+            ev_cooldown = dedup.get_cooldown(ev.violation_type)
             try:
                 self._evidence_executor.submit(
                     self._run_evidence_task,
-                    frame_snap, dets_snap, ev, frame_w, frame_h, states_snap, frame_num, cooldown_snap,
+                    frame_snap, dets_snap, ev, frame_w, frame_h, states_snap, frame_num, ev_cooldown,
                 )
             except Exception:
                 try:
@@ -1285,6 +1511,7 @@ class LiveStreamSession:
                     and not self._ai_done
                     and self._pending_ai_item is None
                     and not self._pending_ai_reset
+                    and not self._pending_rule_resets
                 ):
                     self._ai_cond.wait(timeout=0.1)
 
@@ -1292,6 +1519,8 @@ class LiveStreamSession:
                     break
                 do_reset = self._pending_ai_reset
                 self._pending_ai_reset = False
+                selective_resets = set(self._pending_rule_resets)
+                self._pending_rule_resets.clear()
                 item = self._pending_ai_item
                 self._pending_ai_item = None
                 if item is None and self._ai_done:
@@ -1307,6 +1536,8 @@ class LiveStreamSession:
                 self._track_alias.clear()
                 self._track_last_bbox.clear()
                 self._track_last_seen.clear()
+            elif selective_resets:
+                confirmation.reset_rules(selective_resets)
 
             if item is not None:
                 f_num, f_img, t_s = item
@@ -1341,6 +1572,8 @@ class LiveStreamSession:
             person_states = self._last_person_states
             enable_roi = bool(self.enable_restricted_area)
             roi_snap = list(self.roi_polygons) if enable_roi else []
+            active_rules_draw = default_rule_engine.get_active_rules(self.rule_configs)
+            enabled_classes_draw = default_rule_engine.build_enabled_classes(active_rules_draw)
 
         draw_frame = raw_frame.copy()
         frame_h, frame_w = raw_frame.shape[:2]
@@ -1352,6 +1585,7 @@ class LiveStreamSession:
             roi_polygons=pixel_roi,
             enable_no_helmet=self.enable_no_helmet,
             enable_no_vest=self.enable_no_vest,
+            enabled_classes=enabled_classes_draw,
         )
         if self.draw_hud:
             self._draw_stats_hud(draw_frame)
@@ -1878,9 +2112,12 @@ class LiveEngineManager:
         camera_id: str,
         source: Any,
         site_id: Optional[str] = None,
+        zone_id: Optional[str] = None,
         camera_uuid: Optional[str] = None,
         model_path: Optional[str] = None,
         model_version_id: Optional[str] = None,
+        model_override: bool = False,
+        model_capabilities: Optional[Dict[str, Any]] = None,
         target_fps: float = 25.0,
         ai_fps: float = 15.0,
         roi_polygons: Optional[List[Any]] = None,
@@ -1892,6 +2129,8 @@ class LiveEngineManager:
         enable_no_helmet: bool = True,
         enable_no_vest: bool = True,
         enable_restricted_area: bool = True,
+        rule_configs: Optional[List[EffectiveRuleConfig]] = None,
+        config_version: int = 1,
         enable_scene_cut: bool = True,
         dispatch_enabled: bool = True,
         auto_reconnect: bool = False,
@@ -1939,6 +2178,11 @@ class LiveEngineManager:
                         dispatch_enabled=dispatch_enabled,
                         auto_reconnect=auto_reconnect,
                         loop_on_eof=loop_on_eof,
+                        rule_configs=rule_configs,
+                        config_version=config_version,
+                        zone_id=zone_id,
+                        model_override=model_override,
+                        model_capabilities=model_capabilities,
                     )
                     if camera_uuid:
                         existing.camera_uuid = _validate_safe_id(camera_uuid, "camera_uuid")
@@ -1979,9 +2223,12 @@ class LiveEngineManager:
             camera_id=camera_id,
             source=source,
             site_id=site_id,
+            zone_id=zone_id,
             camera_uuid=camera_uuid,
             model_path=model_path,
             model_version_id=model_version_id,
+            model_override=model_override,
+            model_capabilities=model_capabilities,
             target_fps=target_fps,
             ai_fps=ai_fps,
             roi_polygons=roi_polygons,
@@ -1993,6 +2240,8 @@ class LiveEngineManager:
             enable_no_helmet=enable_no_helmet,
             enable_no_vest=enable_no_vest,
             enable_restricted_area=enable_restricted_area,
+            rule_configs=rule_configs,
+            config_version=config_version,
             enable_scene_cut=enable_scene_cut,
             dispatch_enabled=dispatch_enabled,
             auto_reconnect=auto_reconnect,

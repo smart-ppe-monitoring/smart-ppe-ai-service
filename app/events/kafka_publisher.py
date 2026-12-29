@@ -8,7 +8,7 @@ import logging
 import threading
 from confluent_kafka import Producer
 from app import config
-from app.constants import KAFKA_TOPIC_VIOLATION, KAFKA_PRODUCER_ID
+from app.constants import KAFKA_TOPIC_VIOLATION, KAFKA_PRODUCER_ID, SCHEMA_VERSION
 from app.schemas.violation_event import ViolationEvent
 
 logger = logging.getLogger(__name__)
@@ -89,15 +89,23 @@ def publish_violation(event: ViolationEvent) -> None:
     validated = ViolationEvent.model_validate(event.model_dump(by_alias=True))
 
     envelope = {
+        "schemaVersion": SCHEMA_VERSION,
         "topic": KAFKA_TOPIC_VIOLATION,
         "producer": KAFKA_PRODUCER_ID,
         "payload": validated.model_dump(by_alias=True),
     }
     encoded = json.dumps(envelope, ensure_ascii=False).encode("utf-8")
+    partition_key = (
+        validated.cameraId
+        or validated.cameraCode
+        or validated.siteId
+        or "default"
+    ).encode("utf-8")
     with _producer_lock:
         producer = get_producer()
         producer.produce(
             topic=KAFKA_TOPIC_VIOLATION,
+            key=partition_key,
             value=encoded,
             callback=_delivery_report,
         )

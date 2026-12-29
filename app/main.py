@@ -34,10 +34,17 @@ from app.constants import (
     SEVERITY_HIGH,
     SEVERITY_MEDIUM,
 )
-from app.clients.backend_client import fetch_system_default_rules, fetch_effective_rules, SafetyRulesConfig
-from app.detection.adapter import filter_detections_by_confidence
+from app.clients.backend_client import (
+    fetch_effective_rules,
+    fetch_rule_catalog_sync,
+    fetch_system_default_rules,
+    SafetyRulesConfig,
+)
+from app.detection.adapter import filter_detections_by_confidence, set_dynamic_label_aliases
 from app.detection.detector import Detector, DetectorError, compute_inference_conf
 from app.association.associator import associate
+from app.rules.catalog import EffectiveRuleConfig, normalize_rule_code, rule_catalog_registry
+from app.rules.engine import default_rule_engine
 from app.rules.safety import evaluate as evaluate_safety
 from app.rules.confirmation import ViolationConfirmation
 from app.rules.deduplication import ViolationDeduplicator, ViolationEvent as DedupEvent
@@ -71,15 +78,15 @@ logger = logging.getLogger("smart-ppe-ai-service")
 
 
 def _map_violation_type(raw_type: str) -> str:
-    """Map internal violation string to contract constant."""
-    t = raw_type.lower()
-    if "helmet" in t:
+    """Map internal violation string to contract constant (hỗ trợ cả mã động)."""
+    t = str(raw_type or "").strip().lower()
+    if t in ("no_helmet", "no_hardhat", "no_hard_hat", "helmet"):
         return VIOLATION_NO_HELMET
-    if "vest" in t:
+    if t in ("no_vest", "no_safety_vest", "vest", "safety_vest"):
         return VIOLATION_NO_VEST
-    if "restricted" in t or "area" in t:
+    if t in ("restricted_area", "unauthorized_zone", "restrict"):
         return VIOLATION_RESTRICTED_AREA
-    return raw_type.upper()
+    return normalize_rule_code(raw_type)
 
 
 def _build_violation_event(
@@ -102,39 +109,55 @@ def _build_violation_event(
     raw_object_key: Optional[str] = None,
     raw_checksum: Optional[str] = None,
     cooldown_s: Optional[float] = None,
+    model_version_id: Optional[str] = None,
+    zone_id: Optional[str] = None,
+    rule_config: Optional[EffectiveRuleConfig] = None,
 ) -> ViolationEvent:
-    """Build a Contract 2.1.0-PPE-STABLE compliant ViolationEvent."""
+    """Build a Contract 2.1.0-PPE-STABLE / Schema 3.0 compliant ViolationEvent."""
     v_type = _map_violation_type(ev.violation_type)
-    if v_type == VIOLATION_RESTRICTED_AREA:
-        severity = SEVERITY_CRITICAL
-    elif v_type == VIOLATION_NO_HELMET:
-        severity = SEVERITY_HIGH
+    if rule_config is not None:
+        severity = rule_config.effective_severity
+        desc = rule_config.display_name_vi or rule_catalog_registry.get_rule_display_name(v_type)
+        rule_category = rule_config.category
     else:
-        severity = SEVERITY_MEDIUM
-    if v_type == VIOLATION_NO_HELMET:
-        desc = "Không đội mũ bảo hộ lao động"
-    elif v_type == VIOLATION_NO_VEST:
-        desc = "Không mặc áo phản quang"
-    elif v_type == VIOLATION_RESTRICTED_AREA:
-        desc = "Xâm nhập khu vực nguy hiểm / vùng cấm"
-    else:
-        desc = f"Vi phạm an toàn lao động: {v_type}"
+        if v_type == VIOLATION_RESTRICTED_AREA:
+            severity = SEVERITY_CRITICAL
+            desc = "Xâm nhập khu vực nguy hiểm / vùng cấm"
+        elif v_type == VIOLATION_NO_HELMET:
+            severity = SEVERITY_HIGH
+            desc = "Không đội mũ bảo hộ lao động"
+        elif v_type == VIOLATION_NO_VEST:
+            severity = SEVERITY_MEDIUM
+            desc = "Không mặc áo phản quang"
+        else:
+            severity = rule_catalog_registry.get_default_severity(v_type)
+            desc = rule_catalog_registry.get_rule_display_name(v_type)
+        rule_category = rule_catalog_registry.get_rule_category(v_type)
 
-    # Find the target person detection
+    # Find the target person detection (or fallback to standalone violation bbox)
     target_person = next(
         (d for d in all_detections if d.track_id == ev.person_track_id and d.class_name == "person"),
-        None
+        None,
     )
+    ev_bbox = getattr(ev, "violation_bbox", None)
+    ev_conf = getattr(ev, "violation_confidence", None)
     v_box = None
-    if target_person:
+    if target_person is not None:
         v_box = BoundingBox(
             x=float(target_person.bbox[0]),
             y=float(target_person.bbox[1]),
             width=float(target_person.bbox[2] - target_person.bbox[0]),
             height=float(target_person.bbox[3] - target_person.bbox[1]),
         )
+    elif ev_bbox is not None and len(ev_bbox) == 4:
+        v_box = BoundingBox(
+            x=float(ev_bbox[0]),
+            y=float(ev_bbox[1]),
+            width=max(0.0, float(ev_bbox[2] - ev_bbox[0])),
+            height=max(0.0, float(ev_bbox[3] - ev_bbox[1])),
+        )
 
-    # Convert person and secondary PPE equipment detections to schema format
+    # Convert person and secondary PPE/hazard detections to schema format
     schema_detections = []
     for d in all_detections:
         cls_name = getattr(d, "class_name", "")
@@ -166,11 +189,16 @@ def _build_violation_event(
             )
         )
 
+    v_conf_val = (
+        float(ev_conf)
+        if ev_conf is not None
+        else float(target_person.confidence if target_person else 0.9)
+    )
     v_item = ViolationItem(
         violationType=v_type,
         severity=severity,
         description=desc,
-        confidence=round(float(target_person.confidence if target_person else 0.9), 2),
+        confidence=round(max(0.0, min(1.0, v_conf_val)), 2),
         box=v_box,
     )
 
@@ -213,6 +241,9 @@ def _build_violation_event(
             cooldownDurationMs=max(0, int(round(resolved_cooldown_s * 1000))),
             model=model_name,
             contractVersion=CONTRACT_VERSION,
+            modelVersionId=model_version_id,
+            zoneId=zone_id,
+            ruleCategory=rule_category,
         ),
     )
 
@@ -277,6 +308,24 @@ def run_pipeline(
             extra_restricted_areas=getattr(rules, "restricted_areas", None),
         )
 
+    effective_rule_configs = list(getattr(rules, "rule_configs", None) or []) if rules else []
+    if not effective_rule_configs:
+        effective_rule_configs = rule_catalog_registry.build_effective_rules_from_legacy(
+            enable_no_helmet=getattr(rules, "enable_no_helmet", True) if rules else True,
+            enable_no_vest=getattr(rules, "enable_no_vest", True) if rules else True,
+            enable_restricted_area=getattr(rules, "enable_restricted_area", True) if rules else True,
+            helmet_confirmation_s=helmet_confirmation_duration,
+            vest_confirmation_s=vest_confirmation_duration,
+            restricted_confirmation_s=restricted_confirmation_duration,
+            cooldown_s=float(cooldown_duration),
+            confidence_threshold=conf_threshold,
+        )
+    active_rules = default_rule_engine.get_active_rules(effective_rule_configs)
+    class_conf_map = default_rule_engine.build_class_conf_map(active_rules)
+    ppe_specs = default_rule_engine.build_ppe_specs(active_rules)
+    enabled_classes = default_rule_engine.build_enabled_classes(active_rules)
+    rules_by_code = {r.code: r for r in effective_rule_configs}
+
     logger.info("Initializing VideoReader for source: %s", mask_credentials(actual_source))
     try:
         reader = VideoReader(actual_source)
@@ -285,7 +334,7 @@ def run_pipeline(
         return 1
 
     try:
-        infer_conf = compute_inference_conf(conf_threshold, config.PERSON_CONFIDENCE_THRESHOLD)
+        infer_conf = compute_inference_conf(conf_threshold, config.PERSON_CONFIDENCE_THRESHOLD, class_conf_map)
         detector = Detector(
             model_path=config.YOLO_MODEL_PATH,
             conf=infer_conf,
@@ -306,15 +355,29 @@ def run_pipeline(
     n_frames = 0
     t_detect = 0.0
 
+    duration_map = {
+        VIOLATION_NO_HELMET: helmet_confirmation_duration,
+        VIOLATION_NO_VEST: vest_confirmation_duration,
+        VIOLATION_RESTRICTED_AREA: restricted_confirmation_duration,
+    }
+    grace_map: dict[str, float] = {}
+    cooldown_map: dict[str, float] = {}
+    for rc in effective_rule_configs:
+        duration_map[rc.code] = rc.confirmation_seconds
+        cooldown_map[rc.code] = rc.cooldown_seconds
+        if rc.grace_seconds is not None:
+            grace_map[rc.code] = rc.grace_seconds
+
     confirmation = ViolationConfirmation(
         duration_s=helmet_confirmation_duration,
-        duration_map={
-            VIOLATION_NO_HELMET: helmet_confirmation_duration,
-            VIOLATION_NO_VEST: vest_confirmation_duration,
-            VIOLATION_RESTRICTED_AREA: restricted_confirmation_duration,
-        },
+        duration_map=duration_map,
+        grace_period_map=grace_map or None,
     )
-    dedup = ViolationDeduplicator(camera_id=camera_id, cooldown_s=cooldown_duration)
+    dedup = ViolationDeduplicator(
+        camera_id=camera_id,
+        cooldown_s=cooldown_duration,
+        cooldown_map=cooldown_map or None,
+    )
 
     # SEC-30: Scene cut detection resets tracking & confirmation states.
     # On live RTSP streams, lighting fluctuations (welding flash, headlights, exposure adjust)
@@ -345,16 +408,12 @@ def run_pipeline(
                 detections = filter_detections_by_confidence(
                     raw_detections,
                     default_conf=conf_threshold,
+                    class_conf_map=class_conf_map or None,
                     person_conf=config.PERSON_CONFIDENCE_THRESHOLD,
                 )
                 t_detect += time.time() - t0
 
-                # Determine active required PPE rules based on dynamic rules configuration
-                enable_helmet = getattr(rules, "enable_no_helmet", True) if rules else True
-                enable_vest = getattr(rules, "enable_no_vest", True) if rules else True
-                enable_restricted = getattr(rules, "enable_restricted_area", True) if rules else True
-
-                associations = associate(detections)
+                associations = associate(detections, ppe_specs=ppe_specs or None)
                 frame_h, frame_w = frame.shape[:2]
                 pixel_roi = effective_roi
                 if effective_roi:
@@ -365,10 +424,8 @@ def run_pipeline(
                     associations,
                     frame_w,
                     frame_h,
-                    enable_no_helmet=enable_helmet,
-                    enable_no_vest=enable_vest,
                     roi_polygons=pixel_roi,
-                    enable_restricted_area=enable_restricted,
+                    rule_configs=effective_rule_configs,
                 )
 
                 if reader.is_stream:
@@ -383,7 +440,13 @@ def run_pipeline(
                 raw_frame = frame.copy() if confirmed else None
 
                 # Draw visual bboxes on output frame
-                draw_detections(frame, detections, person_states=person_states, roi_polygons=pixel_roi)
+                draw_detections(
+                    frame,
+                    detections,
+                    person_states=person_states,
+                    roi_polygons=pixel_roi,
+                    enabled_classes=enabled_classes,
+                )
 
                 effective_site = (site_id or config.SITE_CODE).strip() or config.SITE_CODE
                 is_site_uuid = bool(re.match(r"^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$", effective_site, re.IGNORECASE))
@@ -490,6 +553,7 @@ def run_pipeline(
 
                     # 3. Build contract-compliant event
                     model_name = Path(config.YOLO_MODEL_PATH).name
+                    matched_rule_cfg = rules_by_code.get(normalize_rule_code(ev.violation_type))
                     contract_event = _build_violation_event(
                         ev=ev,
                         frame_w=frame_w,
@@ -503,7 +567,10 @@ def run_pipeline(
                         site_id=effective_site if is_site_uuid else None,
                         camera_id=ev_cam if is_cam_uuid else None,
                         site_code=None if is_site_uuid else effective_site,
-                        cooldown_s=cooldown_duration,
+                        cooldown_s=matched_rule_cfg.cooldown_seconds if matched_rule_cfg else cooldown_duration,
+                        model_version_id=getattr(rules, "model_version_id", None) if rules else None,
+                        zone_id=getattr(rules, "zone_id", None) if rules else None,
+                        rule_config=matched_rule_cfg,
                     )
 
                     # 4. Dispatch via Kafka -> HTTP fallback -> Offline Buffer

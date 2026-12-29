@@ -21,17 +21,22 @@ from typing import Any, Dict, List, Optional
 from app import config
 from app.constants import EVENT_AI_MODEL_DEPLOYED
 from app.clients.backend_client import (
+    SafetyRulesConfig,
     check_internal_camera_exists_sync,
     fetch_dynamic_live_max_sessions_sync,
     fetch_effective_rules_sync,
     fetch_internal_active_model_version_sync,
     fetch_internal_active_streams_sync,
+    fetch_rule_catalog_sync,
     parse_camera_media_file_id,
     push_ai_performance_telemetry_sync,
     resolve_media_video_presigned_url_sync,
 )
+from app.detection.adapter import set_dynamic_label_aliases
 from app.events import flush_offline_buffer
+from app.events.hot_reload_subscriber import HotReloadSubscriber
 from app.events.offline_buffer import pending_count
+from app.rules.catalog import rule_catalog_registry
 from app.live_engine import (
     LiveEngineManager,
     LiveSessionLimitError,
@@ -281,6 +286,13 @@ class CameraSyncManager:
         self.last_telemetry_pushed_count: int = 0
         self.last_telemetry_failed_count: int = 0
         self._last_telemetry_monotonic: float = 0.0
+        self._last_catalog_poll_monotonic: float = 0.0
+        self.catalog_poll_interval_s: float = max(
+            15.0, float(getattr(config, "AI_CATALOG_POLL_INTERVAL_S", 300.0))
+        )
+        self.last_catalog_sync_at: Optional[str] = None
+        self.last_catalog_rule_count: int = len(rule_catalog_registry.get_all_rules())
+        self._hot_reload_subscriber: Optional[HotReloadSubscriber] = None
         if hasattr(self.manager, "set_telemetry_flush_callback"):
             self.manager.set_telemetry_flush_callback(self.flush_session_telemetry)
 
@@ -330,7 +342,255 @@ class CameraSyncManager:
             "last_telemetry_push_at": self.last_telemetry_push_at,
             "last_telemetry_pushed_count": self.last_telemetry_pushed_count,
             "last_telemetry_failed_count": self.last_telemetry_failed_count,
+            "catalog_loaded_from_remote": rule_catalog_registry.loaded_from_remote,
+            "catalog_rule_count": self.last_catalog_rule_count,
+            "last_catalog_sync_at": self.last_catalog_sync_at,
+            "hot_reload": (
+                self._hot_reload_subscriber.get_status()
+                if self._hot_reload_subscriber is not None
+                else {
+                    "redis_enabled": False,
+                    "redis_connected": False,
+                    "kafka_enabled": False,
+                    "kafka_connected": False,
+                    "events_received": 0,
+                    "last_event_at": None,
+                    "last_channel": None,
+                    "last_error": None,
+                }
+            ),
         }
+
+    def sync_rule_catalog_once(self) -> int:
+        """Nạp danh mục SafetyRuleCatalog từ Site Service và cập nhật dynamic label aliases."""
+        self._last_catalog_poll_monotonic = time.monotonic()
+        items = fetch_rule_catalog_sync(include_archived=False)
+        if items:
+            count = rule_catalog_registry.update_from_api_payload(items)
+            self.last_catalog_rule_count = count
+            self.last_catalog_sync_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        else:
+            count = len(rule_catalog_registry.get_all_rules())
+            self.last_catalog_rule_count = count
+        # Luôn đồng bộ bảng alias từ registry (bao gồm cả builtin fallback)
+        extra_classes: set[str] = set()
+        for sess in self.manager.iter_sessions():
+            caps = getattr(sess, "model_capabilities", None)
+            if isinstance(caps, dict):
+                for cls_name in caps.get("supportedClasses") or []:
+                    if isinstance(cls_name, str) and cls_name.strip():
+                        extra_classes.add(cls_name.strip().lower())
+        set_dynamic_label_aliases(
+            rule_catalog_registry.build_class_alias_map(extra_supported_classes=extra_classes or None)
+        )
+        return count
+
+    def _resolve_session_model(
+        self,
+        rules: Optional[SafetyRulesConfig],
+    ) -> tuple[Optional[str], Optional[str], bool]:
+        """Tôn trọng modelVersionId/modelPath theo Site/Zone/Camera trước khi fallback global model."""
+        if rules is not None:
+            raw_path = getattr(rules, "model_path", None)
+            raw_mv_id = getattr(rules, "model_version_id", None)
+            resolved_override = _resolve_safe_local_model_path(raw_path, self.models_dir)
+            if resolved_override is not None:
+                is_distinct = (
+                    (raw_mv_id and raw_mv_id != self.active_model_version_id)
+                    or (
+                        self.active_model_path is not None
+                        and _normalize_model_path(resolved_override) != _normalize_model_path(self.active_model_path)
+                    )
+                )
+                return resolved_override, raw_mv_id, bool(is_distinct)
+        return self.active_model_path, self.loaded_model_version_id, False
+
+    def reload_rules_targeted(
+        self,
+        *,
+        site_id: Optional[str] = None,
+        zone_id: Optional[str] = None,
+        camera_id: Optional[str] = None,
+        reload_catalog: bool = False,
+    ) -> Dict[str, Any]:
+        """Hot-reload cấu hình quy tắc có đích theo cameraId / zoneId / siteId (không polling toàn hệ thống)."""
+        if reload_catalog:
+            self.sync_rule_catalog_once()
+
+        reloaded_cameras: List[str] = []
+        reset_rules_by_camera: Dict[str, List[str]] = {}
+        model_restarted_cameras: List[str] = []
+
+        with self._sync_lock:
+            sessions = self.manager.iter_sessions()
+            for sess in sessions:
+                if sess.status in ("stopped", "error"):
+                    continue
+                if camera_id:
+                    matches = (
+                        sess.camera_uuid == camera_id
+                        or sess.camera_id == camera_id
+                        or getattr(sess, "_sync_camera_uuid", None) == camera_id
+                    )
+                    if not matches:
+                        continue
+                elif zone_id:
+                    sess_zone = getattr(sess, "zone_id", None)
+                    if site_id and sess.site_id != site_id:
+                        continue
+                    if sess_zone and sess_zone != zone_id:
+                        continue
+                elif site_id:
+                    if sess.site_id != site_id:
+                        continue
+                elif not sess.managed:
+                    continue
+
+                lookup_cam_id = sess.camera_uuid or (sess.camera_id if UUID_RE.match(sess.camera_id) else None)
+                rules = fetch_effective_rules_sync(
+                    camera_id=lookup_cam_id,
+                    site_id=sess.site_id,
+                )
+                if rules is None:
+                    continue
+
+                # Cập nhật bảng alias nếu model mới khai báo thêm supportedClasses
+                caps = getattr(rules, "model_capabilities", None)
+                if isinstance(caps, dict) and caps.get("supportedClasses"):
+                    set_dynamic_label_aliases(
+                        rule_catalog_registry.build_class_alias_map(
+                            extra_supported_classes=caps.get("supportedClasses")
+                        )
+                    )
+
+                eff_model_path, eff_mv_id, is_override = self._resolve_session_model(rules)
+                model_changed = bool(
+                    eff_model_path
+                    and _normalize_model_path(eff_model_path) != _normalize_model_path(sess.model_path)
+                )
+
+                if model_changed:
+                    try:
+                        reload_source = sess.source
+                        reload_trusted = bool(getattr(sess, "trusted_internal_media", False))
+                        logical_src = getattr(sess, "logical_source", None)
+                        media_file_id = parse_camera_media_file_id(logical_src or "")
+                        if media_file_id:
+                            resigned = resolve_media_video_presigned_url_sync(
+                                media_file_id,
+                                site_id=sess.site_id,
+                            )
+                            if resigned:
+                                reload_source = resigned
+                                reload_trusted = True
+                        self.manager.start_session(
+                            camera_id=sess.camera_id,
+                            camera_uuid=sess.camera_uuid,
+                            source=reload_source,
+                            logical_source=logical_src,
+                            trusted_internal_media=reload_trusted,
+                            site_id=sess.site_id,
+                            zone_id=rules.zone_id or getattr(sess, "zone_id", None),
+                            owner_user_id=getattr(sess, "owner_user_id", None),
+                            owner_site_id=getattr(sess, "owner_site_id", None),
+                            model_path=eff_model_path,
+                            model_version_id=eff_mv_id,
+                            model_override=is_override,
+                            model_capabilities=caps,
+                            target_fps=sess.target_fps,
+                            ai_fps=sess.ai_fps,
+                            roi_polygons=sess.roi_polygons,
+                            confirmation_duration_s=rules.helmet_confirmation_s,
+                            confirmation_duration_vest_s=rules.vest_confirmation_s,
+                            confirmation_duration_restricted_s=rules.restricted_area_confirmation_s,
+                            cooldown_s=float(rules.cooldown_s),
+                            confidence_threshold=rules.confidence,
+                            enable_no_helmet=rules.enable_no_helmet,
+                            enable_no_vest=rules.enable_no_vest,
+                            enable_restricted_area=rules.enable_restricted_area,
+                            rule_configs=rules.rule_configs,
+                            config_version=rules.config_version,
+                            enable_scene_cut=sess.enable_scene_cut,
+                            dispatch_enabled=sess.dispatch_enabled,
+                            auto_reconnect=sess.auto_reconnect,
+                            loop_on_eof=sess.loop_on_eof,
+                            managed=sess.managed,
+                        )
+                        model_restarted_cameras.append(sess.camera_id)
+                        reloaded_cameras.append(sess.camera_id)
+                    except Exception as exc:
+                        logger.warning("[%s] Targeted model hot-reload failed: %s", sess.camera_id, exc)
+                else:
+                    changed_codes = sess.update_config(
+                        enable_no_helmet=rules.enable_no_helmet,
+                        enable_no_vest=rules.enable_no_vest,
+                        enable_restricted_area=rules.enable_restricted_area,
+                        confirmation_duration_s=rules.helmet_confirmation_s,
+                        confirmation_duration_vest_s=rules.vest_confirmation_s,
+                        confirmation_duration_restricted_s=rules.restricted_area_confirmation_s,
+                        cooldown_s=float(rules.cooldown_s),
+                        confidence_threshold=rules.confidence,
+                        rule_configs=rules.rule_configs,
+                        config_version=rules.config_version,
+                        zone_id=rules.zone_id,
+                        model_override=is_override,
+                        model_capabilities=caps,
+                    )
+                    reloaded_cameras.append(sess.camera_id)
+                    if changed_codes:
+                        reset_rules_by_camera[sess.camera_id] = sorted(changed_codes)
+
+        return {
+            "reloaded_cameras": reloaded_cameras,
+            "model_restarted_cameras": model_restarted_cameras,
+            "selective_resets": reset_rules_by_camera,
+            "catalog_reloaded": bool(reload_catalog),
+        }
+
+    def handle_catalog_updated(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        logger.info("Hot-reload event received: ppe.catalog.updated (%s)", payload.get("code") or payload.get("action") or "*")
+        return self.reload_rules_targeted(reload_catalog=True)
+
+    def handle_rules_updated(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        site_id = str(payload.get("siteId") or "").strip() or None
+        zone_id = str(payload.get("zoneId") or "").strip() or None
+        camera_id = str(payload.get("cameraId") or "").strip() or None
+        logger.info(
+            "Hot-reload event received: ppe.rules.updated (site=%s, zone=%s, camera=%s)",
+            site_id, zone_id, camera_id,
+        )
+        return self.reload_rules_targeted(
+            site_id=site_id,
+            zone_id=zone_id,
+            camera_id=camera_id,
+            reload_catalog=False,
+        )
+
+    def handle_model_deployed(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        logger.info(
+            "Hot-reload event received: ppe.ai_model.deployed (version=%s, path=%s)",
+            payload.get("version"), payload.get("modelPath"),
+        )
+        return self.apply_deployed_model_sync(
+            version_id=payload.get("versionId") or payload.get("id"),
+            version=payload.get("version"),
+            model_path=payload.get("modelPath"),
+            trigger=EVENT_AI_MODEL_DEPLOYED,
+            async_reload=True,
+        )
+
+    def start_hot_reload(self) -> None:
+        if self._hot_reload_subscriber is None:
+            self._hot_reload_subscriber = HotReloadSubscriber(
+                on_catalog_updated=self.handle_catalog_updated,
+                on_rules_updated=self.handle_rules_updated,
+                on_model_deployed=self.handle_model_deployed,
+            )
+        self._hot_reload_subscriber.start()
+
+    def stop_hot_reload(self) -> None:
+        if self._hot_reload_subscriber is not None:
+            self._hot_reload_subscriber.stop()
 
     def _perform_session_reloads(
         self,
@@ -370,10 +630,13 @@ class CameraSyncManager:
                         logical_source=logical_src,
                         trusted_internal_media=reload_trusted,
                         site_id=sess.site_id,
+                        zone_id=getattr(sess, "zone_id", None),
                         owner_user_id=getattr(sess, "owner_user_id", None),
                         owner_site_id=getattr(sess, "owner_site_id", None),
                         model_path=resolved_local_path,
                         model_version_id=target_mv_id,
+                        model_override=bool(getattr(sess, "model_override", False)),
+                        model_capabilities=getattr(sess, "model_capabilities", None),
                         target_fps=sess.target_fps,
                         ai_fps=sess.ai_fps,
                         roi_polygons=sess.roi_polygons,
@@ -385,6 +648,8 @@ class CameraSyncManager:
                         enable_no_helmet=sess.enable_no_helmet,
                         enable_no_vest=sess.enable_no_vest,
                         enable_restricted_area=sess.enable_restricted_area,
+                        rule_configs=getattr(sess, "rule_configs", None),
+                        config_version=getattr(sess, "config_version", 1),
                         enable_scene_cut=sess.enable_scene_cut,
                         dispatch_enabled=sess.dispatch_enabled,
                         auto_reconnect=sess.auto_reconnect,
@@ -479,6 +744,9 @@ class CameraSyncManager:
                 to_reload = []
                 for sess in self.manager.iter_sessions():
                     if not sess.managed:
+                        continue
+                    # Tôn trọng override model riêng của Site/Zone/Camera (không ghi đè khi deploy global)
+                    if getattr(sess, "model_override", False):
                         continue
                     if _normalize_model_path(sess.model_path) == target_norm:
                         if self.active_model_version_id:
@@ -670,7 +938,7 @@ class CameraSyncManager:
                         dyn_limit,
                     )
 
-            # 1.5. Đồng bộ định kỳ active model version từ Reporting Service (phòng khi HTTP deploy webhook trượt)
+            # 1.5. Đồng bộ định kỳ active model version & danh mục quy tắc (phòng khi push event trượt)
             if self.enable_reporting_sync:
                 now_mono = time.monotonic()
                 poll_due = (
@@ -680,6 +948,13 @@ class CameraSyncManager:
                 )
                 if poll_due:
                     self.sync_active_model_once()
+
+                catalog_due = (
+                    self._last_catalog_poll_monotonic <= 0.0
+                    or (now_mono - self._last_catalog_poll_monotonic) >= self.catalog_poll_interval_s
+                )
+                if catalog_due:
+                    self.sync_rule_catalog_once()
 
             # 2. Nếu có sự kiện tồn đọng ở offline SQLite buffer, thử flush lại
             try:
@@ -869,6 +1144,34 @@ class CameraSyncManager:
                                 allowed_rtsp_cidrs=list(getattr(config, "LIVE_ALLOWED_RTSP_CIDRS", []) or []),
                             )
 
+                    eff_model_path, eff_mv_id, eff_model_override = self._resolve_session_model(rules)
+                    eff_rule_configs = (
+                        getattr(rules, "rule_configs", None)
+                        if rules is not None
+                        else (getattr(existing_session, "rule_configs", None) if existing_session is not None else None)
+                    )
+                    eff_config_version = (
+                        getattr(rules, "config_version", 1)
+                        if rules is not None
+                        else (getattr(existing_session, "config_version", 1) if existing_session is not None else 1)
+                    )
+                    eff_zone_id = (
+                        (getattr(rules, "zone_id", None) if rules is not None else None)
+                        or cam.get("zoneId")
+                        or (getattr(existing_session, "zone_id", None) if existing_session is not None else None)
+                    )
+                    eff_model_caps = (
+                        getattr(rules, "model_capabilities", None)
+                        if rules is not None
+                        else (getattr(existing_session, "model_capabilities", None) if existing_session is not None else None)
+                    )
+                    if isinstance(eff_model_caps, dict) and eff_model_caps.get("supportedClasses"):
+                        set_dynamic_label_aliases(
+                            rule_catalog_registry.build_class_alias_map(
+                                extra_supported_classes=eff_model_caps.get("supportedClasses")
+                            )
+                        )
+
                     self.manager.start_session(
                         camera_id=code,
                         camera_uuid=cam.get("id"),
@@ -876,8 +1179,11 @@ class CameraSyncManager:
                         logical_source=logical_source,
                         trusted_internal_media=trusted_media,
                         site_id=cam.get("siteId"),
-                        model_path=self.active_model_path,
-                        model_version_id=self.loaded_model_version_id,
+                        zone_id=eff_zone_id,
+                        model_path=eff_model_path,
+                        model_version_id=eff_mv_id,
+                        model_override=eff_model_override,
+                        model_capabilities=eff_model_caps,
                         target_fps=target_fps,
                         ai_fps=ai_fps,
                         roi_polygons=roi_polygons or [],
@@ -889,6 +1195,8 @@ class CameraSyncManager:
                         enable_no_helmet=eff_no_helmet,
                         enable_no_vest=eff_no_vest,
                         enable_restricted_area=eff_restricted,
+                        rule_configs=eff_rule_configs,
+                        config_version=eff_config_version,
                         enable_scene_cut=False,
                         dispatch_enabled=self.dispatch_enabled,
                         auto_reconnect=True,
@@ -988,3 +1296,4 @@ class CameraSyncManager:
             self._thread.join(timeout=3.0)
         self._thread = None
         self.stop_telemetry_background()
+        self.stop_hot_reload()

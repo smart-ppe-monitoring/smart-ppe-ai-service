@@ -1,14 +1,16 @@
 """VI-05: Size filter + safety rules — trạng thái an toàn của từng người, từng frame.
 
-Theo tài liệu Phase 2:
+Theo tài liệu Phase 2 & nâng cấp Strategy Pattern (Phase 3):
   - Person quá nhỏ (< 60px), confidence thấp hoặc bị che khuất -> UNKNOWN,
     không tự kết luận vi phạm (mục tiêu: giảm false alarm).
-  - "Che khuất" không đo được trực tiếp từ bbox đơn, nên dùng proxy: bbox chạm
-    mép khung hình (người bị cắt) -> không xét được luật ở phần bị cắt.
-  - Luật dựa trên kết quả ghép VI-04: thiếu PPE bắt buộc -> VIOLATION_CANDIDATE.
-    Xác nhận vi phạm (CONFIRMED_VIOLATION) thuộc VI-06 (tồn tại liên tục 3 giây).
+  - "Che khuất" dùng proxy: bbox chạm mép khung hình -> không xét luật ở phần bị cắt.
+  - Khi truyền `rule_configs` (Phase 3): ủy quyền sang `RuleEngine` hỗ trợ 4 họ chiến lược
+    (PPE_BODY_REGION, POLYGON_ROI, STANDALONE_EVENT, POSE_BEHAVIOR) và lịch ca `schedules[]`.
+  - Khi không truyền `rule_configs`: giữ 100% đường chạy tương thích ngược cho caller & test cũ.
 """
 from dataclasses import dataclass, field
+from datetime import datetime
+from typing import Any, Optional, Sequence
 import cv2
 import numpy as np
 
@@ -37,9 +39,8 @@ COMPLIANT = STATE_COMPLIANT
 VIOLATION_CANDIDATE = STATE_CANDIDATE
 CONFIRMED_VIOLATION = STATE_CONFIRMED  # trạng thái cuối do VI-06 gán
 UNKNOWN = STATE_UNKNOWN
-# VIOLATION_NO_HELMET, VIOLATION_NO_VEST, VIOLATION_RESTRICTED_AREA imported from app.constants above
 
-# Lớp PPE -> mã vi phạm tương ứng
+# Lớp PPE -> mã vi phạm tương ứng (legacy fallback)
 _VIOLATION_BY_CLASS = {HELMET: VIOLATION_NO_HELMET, SAFETY_VEST: VIOLATION_NO_VEST}
 
 
@@ -82,23 +83,16 @@ def is_inside_roi(person_bbox, roi_polygons) -> bool:
 
 @dataclass
 class PersonState:
-    """Trạng thái an toàn của một người trong một frame."""
+    """Trạng thái an toàn của một người (hoặc sự kiện vùng/độc lập) trong một frame."""
     person_track_id: int
     status: str = UNKNOWN  # COMPLIANT | VIOLATION_CANDIDATE | UNKNOWN
-    violations: list = field(default_factory=list)  # ["no_helmet", ...]
+    violations: list = field(default_factory=list)  # ["NO_HELMET", ...]
     reason: str = ""  # lý do UNKNOWN (quá nhỏ / confidence thấp / bị cắt khung)
+    violation_details: dict[str, Any] = field(default_factory=dict)
 
 
 def _judgeable(assoc, frame_w, frame_h=None, active_classes=None):
-    """Mỗi luật PPE có xét được không:
-    - Người bị cắt ở mép khung thì không kết luận phần đó.
-    - Mũ nằm ở ĐỈNH đầu: chạm mép trên là có thể đã che mất mũ -> không xét.
-    - Áo nằm GIỮA thân: cắt vài px ở mép bên không che được áo; chỉ coi là che khi
-      phần người thấy được hẹp (người gần như đã ra khỏi khung) -> không xét.
-    - Cắt mép dưới (chân) không che mũ/áo nên vẫn xét bình thường.
-    - Người xoay ngang (profile view W/H < PERSON_PROFILE_ASPECT_RATIO_MIN) và không thấy áo:
-      chưa đủ góc quan sát tin cậy để khẳng định vi phạm áo -> không xét được.
-    """
+    """Mỗi luật PPE lõi có xét được không (giữ tương thích ngược cho caller cũ)."""
     x1, y1, x2, y2 = assoc.person_bbox
     w = x2 - x1
     h = max(1, y2 - y1)
@@ -111,7 +105,6 @@ def _judgeable(assoc, frame_w, frame_h=None, active_classes=None):
             out[cls] = y1 > m
         elif cls == SAFETY_VEST:
             cut_side = (x1 <= m or x2 >= frame_w - m) and (w < PERSON_MIN_VISIBLE_WIDTH_PX)
-            # Profile view filter: người xoay ngang (dáng hẹp) và không thấy áo -> không xét được áo
             is_profile = (aspect_ratio < PERSON_PROFILE_ASPECT_RATIO_MIN) and (assoc.vest_track_id is None)
             out[cls] = (not cut_side) and (not is_profile)
         else:
@@ -129,15 +122,32 @@ def evaluate(
     enable_no_vest: bool = True,
     roi_polygons=None,
     enable_restricted_area: bool = True,
+    *,
+    rule_configs: Optional[Sequence[Any]] = None,
+    roi_ids: Optional[list[Optional[str]]] = None,
+    now_dt: Optional[datetime] = None,
+    enforce_model_support: bool = False,
 ):
-    """Tính trạng thái VI-05 cho từng người (kết quả ghép VI-04) trong một frame.
+    """Tính trạng thái VI-05 cho từng người (và sự kiện vùng/độc lập) trong một frame.
 
-    Hỗ trợ tham số linh hoạt:
-      - required_ppe: tuple/list các lớp bắt buộc (vd: ("helmet", "safety_vest"))
-      - hoặc enable_no_helmet (bool) & enable_no_vest (bool) bật/tắt riêng từng luật
-      - roi_polygons: danh sách các polygon vùng nguy hiểm
-      - enable_restricted_area (bool): bật/tắt kiểm tra xâm nhập vùng cấm
+    Hỗ trợ đồng thời:
+      - `rule_configs` (Phase 3): danh sách `EffectiveRuleConfig` chạy qua Strategy RuleEngine.
+      - Các tham số phẳng cũ (`required_ppe`, `enable_no_helmet`, `enable_no_vest`, `enable_restricted_area`).
     """
+    if rule_configs is not None:
+        from app.rules.engine import default_rule_engine
+        return default_rule_engine.evaluate(
+            detections=detections,
+            associations=associations,
+            frame_w=frame_w,
+            frame_h=frame_h,
+            rule_configs=rule_configs,
+            roi_polygons=roi_polygons,
+            roi_ids=roi_ids,
+            now_dt=now_dt,
+            enforce_model_support=enforce_model_support,
+        )
+
     if required_ppe is not None:
         active_required = list(required_ppe)
     else:
@@ -175,9 +185,9 @@ def evaluate(
             if not judgeable.get(cls, True):
                 unjudgeable.append(cls)
                 continue
-            missing = (a.helmet_track_id is None) if cls == HELMET else (a.vest_track_id is None)
+            missing = not a.has_item(cls)
             if missing:
-                violations.append(_VIOLATION_BY_CLASS[cls])
+                violations.append(_VIOLATION_BY_CLASS.get(cls, f"NO_{cls.upper()}"))
 
         # Check restricted area intrusion if enabled and roi_polygons provided
         if enable_restricted_area and roi_polygons:

@@ -54,6 +54,7 @@ from app.live_api import (
     ConfirmSeconds,
     Fps,
     LIVE_SOURCE_MAX_LEN,
+    LiveRuleConfigInput,
     RoiPolygons,
     SafeId,
     UPLOAD_CHUNK_SIZE_BYTES,
@@ -62,6 +63,7 @@ from app.live_api import (
     can_access_uploaded_file,
     create_common_live_router,
     is_valid_video_magic,
+    parse_live_rule_configs_input,
     prune_old_uploads,
     record_upload_metadata,
     resolve_live_source,
@@ -74,7 +76,7 @@ from app.live_engine import (
     live_engine_manager,
     preload_detector,
 )
-from app.live_sync import CameraSyncManager, _extract_roi_polygons_from_config
+from app.live_sync import CameraSyncManager, _extract_roi_polygons_from_config, _resolve_safe_local_model_path
 
 logger = logging.getLogger("ai_server")
 
@@ -114,6 +116,16 @@ class ProductionLiveStartRequest(BaseModel):
     enable_scene_cut: bool = False
     auto_reconnect: bool = True
     loop_on_eof: bool = True
+    rule_configs: Optional[list[LiveRuleConfigInput]] = None
+
+
+class RulesReloadRequest(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    siteId: Optional[str] = None
+    zoneId: Optional[str] = None
+    cameraId: Optional[str] = None
+    reloadCatalog: bool = False
 
 
 class LiveRuntimeConfigPatchRequest(BaseModel):
@@ -142,6 +154,10 @@ class LiveSyncRequest(BaseModel):
 
 def _startup_sync_and_prewarm() -> None:
     try:
+        camera_sync_manager.sync_rule_catalog_once()
+    except Exception as exc:
+        logger.debug("Startup rule catalog sync skipped: %s", exc)
+    try:
         camera_sync_manager.sync_active_model_once()
     except Exception as exc:
         logger.debug("Startup active model sync skipped: %s", exc)
@@ -163,9 +179,11 @@ async def lifespan(_app: FastAPI):
         ).start()
         if config.AI_AUTO_SYNC_ENABLED:
             camera_sync_manager.start_background()
+        camera_sync_manager.start_hot_reload()
         if config.AI_TELEMETRY_ENABLED:
             camera_sync_manager.start_telemetry_background()
     yield
+    camera_sync_manager.stop_hot_reload()
     camera_sync_manager.stop_telemetry_background()
     camera_sync_manager.stop_background()
     try:
@@ -234,6 +252,7 @@ def health_check():
         "active_model_version_id": sync_status.get("active_model_version_id"),
         "active_model_version": sync_status.get("active_model_version"),
         "active_model_sync_status": sync_status.get("active_model_sync_status"),
+        "hot_reload": sync_status.get("hot_reload"),
     }
 
 
@@ -350,6 +369,22 @@ async def trigger_live_sync(
     }
 
 
+@app.post("/api/live/rules/reload", tags=["Live Stream AI Engine"], summary="Hot-reload có đích cấu hình quy tắc & danh mục theo camera/zone/site")
+async def trigger_rules_hot_reload(
+    req: Optional[RulesReloadRequest] = Body(default=None),
+    _auth: AuthContext = Depends(require_admin_or_permission(PERM_PPE_CAMERA_MANAGE)),
+):
+    payload = req or RulesReloadRequest()
+    result = await asyncio.to_thread(
+        camera_sync_manager.reload_rules_targeted,
+        site_id=payload.siteId,
+        zone_id=payload.zoneId,
+        camera_id=payload.cameraId,
+        reload_catalog=payload.reloadCatalog,
+    )
+    return {"status": "reloaded", **result}
+
+
 @app.post("/api/upload", tags=["Live Stream AI Engine"], summary="Tải lên video test (.mp4/.mov/.avi/.mkv) để chạy AI Live")
 async def upload_live_video(
     file: UploadFile = File(...),
@@ -458,6 +493,13 @@ async def start_production_live(
     eff_no_helmet = req.enable_no_helmet
     eff_no_vest = req.enable_no_vest
     eff_restricted = req.enable_restricted_area
+    eff_rule_configs = parse_live_rule_configs_input(req.rule_configs)
+    eff_config_version = 1
+    eff_zone_id: Optional[str] = None
+    eff_model_override_path: Optional[str] = None
+    eff_model_override_id: Optional[str] = None
+    eff_model_override = False
+    eff_model_caps: Optional[dict] = None
 
     if _needs_internal_camera_lookup(req.source):
         cam = await asyncio.to_thread(
@@ -534,6 +576,16 @@ async def start_production_live(
             eff_no_helmet = bool(rules.enable_no_helmet)
             eff_no_vest = bool(rules.enable_no_vest)
             eff_restricted = bool(rules.enable_restricted_area)
+            if eff_rule_configs is None:
+                eff_rule_configs = rules.rule_configs
+            eff_config_version = getattr(rules, "config_version", 1)
+            eff_zone_id = getattr(rules, "zone_id", None) or cam.get("zoneId")
+            eff_model_caps = getattr(rules, "model_capabilities", None)
+            override_path = _resolve_safe_local_model_path(getattr(rules, "model_path", None), MODELS_DIR)
+            if override_path is not None:
+                eff_model_override_path = override_path
+                eff_model_override_id = getattr(rules, "model_version_id", None)
+                eff_model_override = True
     else:
         if (
             not auth.is_internal
@@ -596,8 +648,22 @@ async def start_production_live(
             if auth.site_ids:
                 resolved_site_id = next(iter(sorted(auth.site_ids)))
 
-    model_path = resolve_model_path(req.model, MODELS_DIR) or camera_sync_manager.active_model_path
-    active_mv_id = camera_sync_manager.loaded_model_version_id if not req.model else None
+    explicit_model_path = resolve_model_path(req.model, MODELS_DIR)
+    model_path: Optional[str] = None
+    active_mv_id: Optional[str] = None
+    model_override_flag = False
+    if explicit_model_path:
+        model_path = explicit_model_path
+        active_mv_id = None
+        model_override_flag = True
+    elif eff_model_override_path:
+        model_path = eff_model_override_path
+        active_mv_id = eff_model_override_id
+        model_override_flag = eff_model_override
+    else:
+        model_path = camera_sync_manager.active_model_path
+        active_mv_id = camera_sync_manager.loaded_model_version_id
+        model_override_flag = False
 
     try:
         session = await asyncio.to_thread(
@@ -608,8 +674,11 @@ async def start_production_live(
             logical_source=logical_source_val,
             trusted_internal_media=trusted_media_flag,
             site_id=resolved_site_id,
+            zone_id=eff_zone_id,
             model_path=model_path,
             model_version_id=active_mv_id,
+            model_override=model_override_flag,
+            model_capabilities=eff_model_caps,
             target_fps=req.target_fps,
             ai_fps=req.ai_fps,
             roi_polygons=resolved_roi,
@@ -621,6 +690,8 @@ async def start_production_live(
             enable_no_helmet=eff_no_helmet,
             enable_no_vest=eff_no_vest,
             enable_restricted_area=eff_restricted,
+            rule_configs=eff_rule_configs,
+            config_version=eff_config_version,
             enable_scene_cut=req.enable_scene_cut,
             dispatch_enabled=dispatch_flag,
             auto_reconnect=req.auto_reconnect,
