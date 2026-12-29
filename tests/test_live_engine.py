@@ -645,3 +645,99 @@ def test_scan_models_from_disk_defaults_to_yolo11s_joint_phase3(tmp_path, monkey
     assert models_fb[0]["name"] == "yolo11s_joint_phase3"
     assert models_fb[0]["is_default"] is True
 
+
+def test_raw_evidence_endpoint_and_schema(tmp_path, monkeypatch):
+    """GET /api/live/evidence/<12hex>_raw.jpg must pass validation and Evidence hides null raw fields."""
+    from app import config
+    from app.live_api import EVIDENCE_FILE_RE
+    from app.schemas.violation_event import Evidence
+
+    assert EVIDENCE_FILE_RE.match("a1b2c3d4e5f6.jpg")
+    assert EVIDENCE_FILE_RE.match("a1b2c3d4e5f6_ref.jpg")
+    assert EVIDENCE_FILE_RE.match("a1b2c3d4e5f6_raw.jpg")
+    assert not EVIDENCE_FILE_RE.match("a1b2c3d4e5f6_evil.jpg")
+
+    monkeypatch.setattr(config, "EVIDENCE_DIR", str(tmp_path))
+    raw_file = tmp_path / "a1b2c3d4e5f6_raw.jpg"
+    raw_file.write_bytes(b"\xff\xd8\xff\xe0RAW")
+
+    client = TestClient(app)
+    res = client.get("/api/live/evidence/a1b2c3d4e5f6_raw.jpg")
+    assert res.status_code == 200
+    assert res.content == b"\xff\xd8\xff\xe0RAW"
+
+    ev_without_raw = Evidence(snapshotUrl="https://cdn.example.com/a.jpg").model_dump()
+    assert "rawSnapshotUrl" not in ev_without_raw
+    assert "rawObjectKey" not in ev_without_raw
+    assert "rawChecksum" not in ev_without_raw
+
+    ev_with_raw = Evidence(
+        snapshotUrl="https://cdn.example.com/a.jpg",
+        rawSnapshotUrl="https://cdn.example.com/a_raw.jpg",
+        rawObjectKey="evidences/s/c/a_raw.jpg",
+        rawChecksum="abc123",
+    ).model_dump()
+    assert ev_with_raw["rawSnapshotUrl"] == "https://cdn.example.com/a_raw.jpg"
+    assert ev_with_raw["rawObjectKey"] == "evidences/s/c/a_raw.jpg"
+    assert ev_with_raw["rawChecksum"] == "abc123"
+
+
+def test_live_dispatch_uploads_clean_raw_frame(tmp_path, monkeypatch):
+    """_dispatch_evidence_async must save clean raw frame, upload with _raw suffix, and populate payload."""
+    import numpy as np
+    from unittest.mock import patch
+    from app import config
+    from app.detection.adapter import Detection
+    from app.live_engine import LiveStreamSession
+    from app.rules.deduplication import ViolationEvent as DedupEvent
+    from app.constants import VIOLATION_NO_HELMET
+
+    monkeypatch.setattr(config, "EVIDENCE_DIR", str(tmp_path))
+    monkeypatch.setattr(config, "KAFKA_ENABLED", False)
+
+    sess = LiveStreamSession(
+        camera_id="CAM-RAW",
+        source="demo.mp4",
+        site_id="SITE-RAW",
+        dispatch_enabled=True,
+    )
+    frame_clean = np.zeros((48, 64, 3), dtype=np.uint8)
+    det = Detection(class_name="person", confidence=0.9, bbox=(10, 10, 50, 40), track_id=1)
+    ev = DedupEvent(
+        event_id="abcdef123456",
+        camera_id="CAM-RAW",
+        person_track_id=1,
+        canonical_person_id=1,
+        violation_type=VIOLATION_NO_HELMET,
+        start_t=0.0,
+        confirmed_t=2.0,
+        duration_s=2.0,
+    )
+
+    uploaded_suffixes = []
+    dispatched = []
+
+    def fake_upload(image_bytes, site_code, camera_code, track_id, suffix=""):
+        uploaded_suffixes.append(suffix)
+        return f"http://minio.local:9000/ppe-evidences/evidences/{site_code}/{camera_code}/{suffix}.jpg"
+
+    with patch("app.storage.minio_client.upload_snapshot", side_effect=fake_upload), \
+         patch("app.live_engine.dispatch_event", side_effect=lambda evt, sync=False: dispatched.append(evt) or "http"):
+        sess._dispatch_evidence_async(
+            frame_copy=frame_clean,
+            detections_copy=[det],
+            ev=ev,
+            frame_w=64,
+            frame_h=48,
+            person_states_copy=[],
+            frame_num=1,
+            cooldown_s=30.0,
+        )
+
+    assert "abcdef123456" in uploaded_suffixes
+    assert "abcdef123456_raw" in uploaded_suffixes
+    assert len(dispatched) == 1
+    assert dispatched[0].evidence.rawSnapshotUrl.endswith("abcdef123456_raw.jpg")
+    assert dispatched[0].evidence.rawChecksum is not None
+    assert sess.recent_violations[-1]["raw_snapshot_url"] == "/api/live/evidence/abcdef123456_raw.jpg"
+

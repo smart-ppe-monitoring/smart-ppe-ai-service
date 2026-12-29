@@ -35,7 +35,8 @@ from app.constants import (
     SEVERITY_MEDIUM,
 )
 from app.clients.backend_client import fetch_system_default_rules, fetch_effective_rules, SafetyRulesConfig
-from app.detection.detector import Detector, DetectorError
+from app.detection.adapter import filter_detections_by_confidence
+from app.detection.detector import Detector, DetectorError, compute_inference_conf
 from app.association.associator import associate
 from app.rules.safety import evaluate as evaluate_safety
 from app.rules.confirmation import ViolationConfirmation
@@ -97,6 +98,9 @@ def _build_violation_event(
     reference_object_key: Optional[str] = None,
     checksum: Optional[str] = None,
     reference_checksum: Optional[str] = None,
+    raw_snapshot_url: Optional[str] = None,
+    raw_object_key: Optional[str] = None,
+    raw_checksum: Optional[str] = None,
     cooldown_s: Optional[float] = None,
 ) -> ViolationEvent:
     """Build a Contract 2.1.0-PPE-STABLE compliant ViolationEvent."""
@@ -187,11 +191,14 @@ def _build_violation_event(
         evidence=Evidence(
             snapshotUrl=snapshot_url,
             referenceSnapshotUrl=reference_snapshot_url,
+            rawSnapshotUrl=raw_snapshot_url,
             clipUrl=None,
             objectKey=object_key,
             referenceObjectKey=reference_object_key,
+            rawObjectKey=raw_object_key,
             checksum=checksum,
             referenceChecksum=reference_checksum,
+            rawChecksum=raw_checksum,
             frameResolution=FrameResolution(width=frame_w, height=frame_h),
         ),
         detections=schema_detections,
@@ -278,9 +285,10 @@ def run_pipeline(
         return 1
 
     try:
+        infer_conf = compute_inference_conf(conf_threshold, config.PERSON_CONFIDENCE_THRESHOLD)
         detector = Detector(
             model_path=config.YOLO_MODEL_PATH,
-            conf=conf_threshold,
+            conf=infer_conf,
             device=config.DEVICE,
             imgsz=config.MODEL_IMGSZ,
         ).load()
@@ -333,7 +341,12 @@ def run_pipeline(
                     dedup.on_tracker_reset()
                 n_frames += 1
                 t0 = time.time()
-                detections = detector.detect(frame)
+                raw_detections = detector.detect(frame)
+                detections = filter_detections_by_confidence(
+                    raw_detections,
+                    default_conf=conf_threshold,
+                    person_conf=config.PERSON_CONFIDENCE_THRESHOLD,
+                )
                 t_detect += time.time() - t0
 
                 # Determine active required PPE rules based on dynamic rules configuration
@@ -366,6 +379,9 @@ def run_pipeline(
                     t_frame = (num - 1) / (reader.fps if reader.fps > 0 else 25.0)
                 confirmed = confirmation.update(t_frame, person_states, frame=frame, detections=detections)
 
+                # Capture clean frame before drawing visual overlays (only when confirmed candidates exist)
+                raw_frame = frame.copy() if confirmed else None
+
                 # Draw visual bboxes on output frame
                 draw_detections(frame, detections, person_states=person_states, roi_polygons=pixel_roi)
 
@@ -380,10 +396,17 @@ def run_pipeline(
                         ev.camera_id, ev.person_track_id, ev.violation_type, ev.duration_s,
                     )
 
-                    # 1. Save evidence snapshots locally (violation + reference)
-                    evidence_res = save_evidence(frame, detections, ev, config.EVIDENCE_DIR)
+                    # 1. Save evidence snapshots locally (violation + reference + clean raw frame)
+                    evidence_res = save_evidence(
+                        frame,
+                        detections,
+                        ev,
+                        config.EVIDENCE_DIR,
+                        raw_frame=raw_frame,
+                    )
                     snapshot_url = None
                     reference_snapshot_url = None
+                    raw_snapshot_url = None
 
                     # 2. Upload to MinIO if client is ready, otherwise use local path
                     if evidence_res.status == "saved" and evidence_res.path:
@@ -429,6 +452,28 @@ def run_pipeline(
                         except Exception as m_err:
                             logger.debug("MinIO reference upload skipped (%s), using local reference", m_err)
 
+                    # 2c. Upload clean raw snapshot to MinIO if available (for future YOLO retraining)
+                    raw_path = getattr(evidence_res, "raw_path", "")
+                    if evidence_res.status == "saved" and raw_path:
+                        try:
+                            from app.storage.minio_client import upload_snapshot
+                            with open(raw_path, "rb") as f:
+                                raw_bytes = f.read()
+                            raw_snapshot_url = upload_snapshot(
+                                image_bytes=raw_bytes,
+                                site_code=effective_site,
+                                camera_code=ev.camera_id,
+                                track_id=ev.person_track_id,
+                                suffix=f"{ev.event_id}_raw",
+                            )
+                            logger.info("Uploaded raw snapshot to MinIO: %s", raw_snapshot_url)
+                            try:
+                                Path(raw_path).unlink(missing_ok=True)
+                            except Exception:
+                                pass
+                        except Exception as m_err:
+                            logger.debug("MinIO raw upload skipped (%s), using local reference", m_err)
+
                     # SEC-25: Construct valid HTTP edge gateway URL if MinIO upload failed or was skipped
                     edge_base = os.getenv("EDGE_GATEWAY_URL", f"{config.BACKEND_BASE_URL}/evidences").rstrip("/")
                     if not snapshot_url or not (str(snapshot_url).startswith("http://") or str(snapshot_url).startswith("https://")):
@@ -439,6 +484,10 @@ def run_pipeline(
                         ref_file = Path(evidence_res.reference_path).name
                         reference_snapshot_url = f"{edge_base}/{effective_site}/{ev.camera_id}/{ref_file}"
 
+                    if raw_path and (not raw_snapshot_url or not (str(raw_snapshot_url).startswith("http://") or str(raw_snapshot_url).startswith("https://"))):
+                        raw_file = Path(raw_path).name
+                        raw_snapshot_url = f"{edge_base}/{effective_site}/{ev.camera_id}/{raw_file}"
+
                     # 3. Build contract-compliant event
                     model_name = Path(config.YOLO_MODEL_PATH).name
                     contract_event = _build_violation_event(
@@ -447,6 +496,7 @@ def run_pipeline(
                         frame_h=frame_h,
                         snapshot_url=snapshot_url,
                         reference_snapshot_url=reference_snapshot_url,
+                        raw_snapshot_url=raw_snapshot_url,
                         all_detections=detections,
                         model_name=model_name,
                         event_id=ev.event_id,

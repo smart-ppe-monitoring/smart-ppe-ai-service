@@ -70,3 +70,29 @@ def normalize_results(results, frame_w: int, frame_h: int):
         detections.append(Detection(class_name=name, confidence=float(conf),
                                     bbox=bbox, track_id=track_id))
     return detections
+
+
+def filter_detections_by_confidence(
+    detections: list[Detection],
+    default_conf: float,
+    class_conf_map: Optional[dict[str, float]] = None,
+    person_conf: Optional[float] = None,
+) -> list[Detection]:
+    """Lọc danh sách Detection theo ngưỡng tin cậy riêng cho từng lớp đối tượng.
+
+    Ưu tiên:
+      1. class_conf_map[d.class_name] nếu được cấu hình
+      2. person_conf nếu d.class_name == PERSON
+      3. default_conf cho các lớp PPE còn lại
+    """
+    out: list[Detection] = []
+    for d in detections:
+        if class_conf_map and d.class_name in class_conf_map:
+            min_c = float(class_conf_map[d.class_name])
+        elif d.class_name == PERSON and person_conf is not None:
+            min_c = float(person_conf)
+        else:
+            min_c = float(default_conf)
+        if d.confidence >= min_c:
+            out.append(d)
+    return out

@@ -154,6 +154,41 @@ def test_safety_rules():
     assert len(failed) == 0, f"Failed tests: {failed}"
 
 
+def test_per_class_confidence_filtering():
+    from app.detection.adapter import filter_detections_by_confidence
+    from app.detection.detector import compute_inference_conf
+
+    assert compute_inference_conf(0.80, 0.50) == 0.50
+    assert compute_inference_conf(0.40, 0.50) == 0.40
+    assert compute_inference_conf(0.80, 0.50, {"safety_gloves": 0.35}) == 0.35
+    assert compute_inference_conf(0.80, 0.50, {"tiny": 0.02}) == 0.10
+
+    raw = [
+        D("person", 0, 0, 100, 200, tid=1, conf=0.55),
+        D("person", 10, 0, 110, 200, tid=2, conf=0.45),
+        D("helmet", 10, 10, 40, 40, tid=3, conf=0.82),
+        D("helmet", 50, 10, 80, 40, tid=4, conf=0.65),
+        D("safety_gloves", 20, 80, 35, 95, tid=5, conf=0.40),
+    ]
+    filtered = filter_detections_by_confidence(raw, default_conf=0.80, person_conf=0.50)
+    assert [(d.class_name, d.track_id) for d in filtered] == [
+        ("person", 1),
+        ("helmet", 3),
+    ]
+
+    filtered_with_gloves = filter_detections_by_confidence(
+        raw,
+        default_conf=0.80,
+        person_conf=0.50,
+        class_conf_map={"safety_gloves": 0.35},
+    )
+    assert [(d.class_name, d.track_id) for d in filtered_with_gloves] == [
+        ("person", 1),
+        ("helmet", 3),
+        ("safety_gloves", 5),
+    ]
+
+
 if __name__ == "__main__":
     failed = run_tests()
     print()

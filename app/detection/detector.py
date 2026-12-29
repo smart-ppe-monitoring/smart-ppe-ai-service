@@ -23,6 +23,18 @@ def auto_device():
     return "cpu"
 
 
+def compute_inference_conf(
+    default_conf: float,
+    person_conf: float,
+    class_conf_map: dict[str, float] | None = None,
+) -> float:
+    """Tính ngưỡng inference nền thấp nhất để không làm rơi sớm các lớp cần ngưỡng thấp hơn."""
+    candidates = [float(default_conf), float(person_conf)]
+    if class_conf_map:
+        candidates.extend(float(v) for v in class_conf_map.values())
+    return max(0.10, min(candidates))
+
+
 class Detector:
     def __init__(self, model_path=None, imgsz=None, conf=None, device=None, track=True):
         self.model_path = model_path or config.MODEL_PATH

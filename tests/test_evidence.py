@@ -103,6 +103,23 @@ def run_tests():
         check("có reference_frame -> lưu <event_id>_ref.jpg",
               r8.status == "saved" and ref_file is not None and ref_file.exists() and ref_file.name == "888888888888_ref.jpg")
 
+        # 10. Không truyền raw_frame -> raw_path rỗng, không tạo file _raw.jpg
+        check("không truyền raw_frame -> raw_path rỗng",
+              r8.raw_path == "" and not (Path(tmp) / "ev" / "888888888888_raw.jpg").exists())
+
+        # 11. Có raw_frame -> lưu <event_id>_raw.jpg sạch (không overlay đỏ tại tâm bbox)
+        raw_clean = fake_frame(64, 48)
+        r9 = save_evidence(fake_frame(64, 48), [D("person", 10, 10, 50, 40, tid=1)],
+                           ev("999999999999"), Path(tmp) / "ev", raw_frame=raw_clean)
+        raw_file = Path(r9.raw_path) if r9.raw_path else None
+        img9_raw = cv2.imread(str(raw_file)) if raw_file else None
+        img9_ann = cv2.imread(str(r9.path))
+        check("có raw_frame -> lưu <event_id>_raw.jpg sạch không overlay đỏ",
+              r9.status == "saved" and raw_file is not None and raw_file.exists()
+              and raw_file.name == "999999999999_raw.jpg"
+              and img9_raw is not None and int(img9_raw[25, 30][2]) == 0
+              and img9_ann is not None and int(img9_ann[25, 30][2]) > int(img9_ann[25, 30][0]) + 40)
+
     return failed
 
 

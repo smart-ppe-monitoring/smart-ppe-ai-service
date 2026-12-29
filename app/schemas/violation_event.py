@@ -30,18 +30,29 @@ class FrameResolution(BaseModel):
 class Evidence(BaseModel):
     snapshotUrl: str          # Must be a valid HTTP URL accessible from MinIO
     referenceSnapshotUrl: Optional[str] = None  # URL ảnh đối chứng chụp trước đó
+    rawSnapshotUrl: Optional[str] = None        # URL ảnh gốc sạch (không vẽ overlay/bbox)
     clipUrl: Optional[str] = None
     objectKey: Optional[str] = None
     referenceObjectKey: Optional[str] = None
+    rawObjectKey: Optional[str] = None
     checksum: Optional[str] = None
     referenceChecksum: Optional[str] = None
+    rawChecksum: Optional[str] = None
     frameResolution: FrameResolution = Field(default_factory=FrameResolution)
 
     @model_serializer(mode="wrap")
     def serialize_model(self, handler):
         res = handler(self)
         if isinstance(res, dict):
-            for opt_key in ("objectKey", "referenceObjectKey", "checksum", "referenceChecksum"):
+            for opt_key in (
+                "rawSnapshotUrl",
+                "objectKey",
+                "referenceObjectKey",
+                "rawObjectKey",
+                "checksum",
+                "referenceChecksum",
+                "rawChecksum",
+            ):
                 if res.get(opt_key) is None:
                     res.pop(opt_key, None)
         return res

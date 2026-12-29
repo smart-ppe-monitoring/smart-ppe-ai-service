@@ -42,8 +42,8 @@ from app.constants import (
     VIOLATION_NO_VEST,
     VIOLATION_RESTRICTED_AREA,
 )
-from app.detection.adapter import PERSON
-from app.detection.detector import Detector, DetectorError
+from app.detection.adapter import PERSON, filter_detections_by_confidence
+from app.detection.detector import Detector, DetectorError, compute_inference_conf
 from app.association.associator import associate
 from app.rules.safety import PersonState, evaluate as evaluate_safety, is_inside_roi
 from app.rules.confirmation import ViolationConfirmation
@@ -719,7 +719,14 @@ class LiveStreamSession:
                     annotated_frame = frame_copy
 
             ev_dir = Path(config.EVIDENCE_DIR).resolve()
-            evidence_res = save_evidence(annotated_frame, detections_copy, ev, ev_dir)
+            evidence_res = save_evidence(
+                annotated_frame,
+                detections_copy,
+                ev,
+                ev_dir,
+                raw_frame=frame_copy,
+            )
+            raw_path = getattr(evidence_res, "raw_path", "")
 
             if evidence_res.status == "saved":
                 owner_uid = getattr(self, "owner_user_id", None)
@@ -734,6 +741,13 @@ class LiveStreamSession:
                 if evidence_res.reference_path:
                     register_evidence_owner(
                         Path(evidence_res.reference_path).name,
+                        site_id=owner_sid,
+                        owner_user_id=owner_uid,
+                        managed=self.managed,
+                    )
+                if raw_path:
+                    register_evidence_owner(
+                        Path(raw_path).name,
                         site_id=owner_sid,
                         owner_user_id=owner_uid,
                         managed=self.managed,
@@ -753,8 +767,14 @@ class LiveStreamSession:
                 if evidence_res.status == "saved" and evidence_res.reference_path
                 else None
             )
+            local_raw_url = (
+                f"/api/live/evidence/{Path(raw_path).name}"
+                if evidence_res.status == "saved" and raw_path
+                else None
+            )
             snapshot_url = local_snapshot_url
             reference_snapshot_url = local_ref_url
+            raw_snapshot_url = local_raw_url
 
             if not self.dispatch_enabled:
                 # Chế độ test: giữ nguyên ảnh bằng chứng & ảnh đối chứng cục bộ để hiển thị ngay trên UI
@@ -765,6 +785,7 @@ class LiveStreamSession:
                     method="disabled",
                     e2e_latency=e2e_latency,
                     reference_snapshot_url=local_ref_url,
+                    raw_snapshot_url=local_raw_url,
                     frame_num=frame_num,
                 )
                 return
@@ -772,6 +793,7 @@ class LiveStreamSession:
             # 2. Upload MinIO nếu khả dụng
             snap_checksum = None
             ref_checksum = None
+            raw_checksum = None
             if evidence_res.status == "saved" and evidence_res.path:
                 try:
                     from app.storage.minio_client import upload_snapshot
@@ -826,6 +848,34 @@ class LiveStreamSession:
                 except Exception as m_err:
                     logger.debug("[%s] MinIO ref upload skipped: %s", self.camera_id, m_err)
 
+            # 2c. Upload ảnh gốc sạch raw_frame phục vụ tái huấn luyện YOLO
+            if evidence_res.status == "saved" and raw_path:
+                try:
+                    from app.storage.minio_client import upload_snapshot
+                    with open(raw_path, "rb") as f:
+                        raw_bytes = f.read()
+                    raw_checksum = hashlib.sha256(raw_bytes).hexdigest()
+                    try:
+                        minio_raw_url = upload_snapshot(
+                            image_bytes=raw_bytes,
+                            site_code=self.site_id,
+                            camera_code=ev.camera_id,
+                            track_id=ev.person_track_id,
+                            suffix=f"{ev.event_id}_raw",
+                        )
+                    except TypeError:
+                        minio_raw_url = upload_snapshot(
+                            image_bytes=raw_bytes,
+                            site_code=self.site_id,
+                            camera_code=ev.camera_id,
+                            track_id=ev.person_track_id,
+                            suffix="raw",
+                        )
+                    if minio_raw_url:
+                        raw_snapshot_url = minio_raw_url
+                except Exception as m_err:
+                    logger.debug("[%s] MinIO raw upload skipped: %s", self.camera_id, m_err)
+
             # 3. Fallback sang Edge Gateway HTTP URL cho Contract nếu chưa có MinIO URL
             edge_base = (
                 config.BACKEND_BASE_URL.rstrip("/")
@@ -842,10 +892,16 @@ class LiveStreamSession:
                 ref_name = Path(evidence_res.reference_path).name
                 contract_ref_url = f"{edge_base}/evidences/{self.site_id}/{ev.camera_id}/{ref_name}"
 
+            contract_raw_url = raw_snapshot_url
+            if raw_path and (not contract_raw_url or not str(contract_raw_url).startswith(("http://", "https://"))):
+                raw_name = Path(raw_path).name
+                contract_raw_url = f"{edge_base}/evidences/{self.site_id}/{ev.camera_id}/{raw_name}"
+
             # 4. Đóng gói ViolationEvent chuẩn Contract (kèm UUID camera/site & objectKey MinIO nếu có)
             model_name = Path(self.model_path).name
             snap_object_key = _extract_object_key_from_url(contract_snap_url)
             ref_object_key = _extract_object_key_from_url(contract_ref_url) if contract_ref_url else None
+            raw_object_key = _extract_object_key_from_url(contract_raw_url) if contract_raw_url else None
             resolved_site_uuid = self.site_id if UUID_RE.match(self.site_id) else None
             resolved_cam_uuid = (
                 self.camera_uuid
@@ -864,6 +920,7 @@ class LiveStreamSession:
                 frame_h=frame_h,
                 snapshot_url=contract_snap_url,
                 reference_snapshot_url=contract_ref_url,
+                raw_snapshot_url=contract_raw_url,
                 all_detections=detections_copy,
                 model_name=model_name,
                 event_id=ev.event_id,
@@ -872,8 +929,10 @@ class LiveStreamSession:
                 site_code=None if resolved_site_uuid else self.site_id,
                 object_key=snap_object_key,
                 reference_object_key=ref_object_key,
+                raw_object_key=raw_object_key,
                 checksum=snap_checksum,
                 reference_checksum=ref_checksum,
+                raw_checksum=raw_checksum,
                 cooldown_s=effective_cooldown_s,
             )
 
@@ -887,6 +946,7 @@ class LiveStreamSession:
                 method=method,
                 e2e_latency=e2e_latency,
                 reference_snapshot_url=local_ref_url or reference_snapshot_url,
+                raw_snapshot_url=local_raw_url or raw_snapshot_url,
                 frame_num=frame_num,
             )
 
@@ -913,6 +973,7 @@ class LiveStreamSession:
         method: str,
         e2e_latency: float,
         reference_snapshot_url: Optional[str] = None,
+        raw_snapshot_url: Optional[str] = None,
         frame_num: int = 0,
     ):
         """Ghi nhận vi phạm gần nhất phục vụ API /stats (tối đa 50 bản ghi)."""
@@ -940,6 +1001,7 @@ class LiveStreamSession:
                 "frame": frame_num,
                 "snapshot_url": snapshot_url,
                 "reference_snapshot_url": reference_snapshot_url,
+                "raw_snapshot_url": raw_snapshot_url,
                 "has_reference": bool(reference_snapshot_url),
                 "reference_type": getattr(ev, "reference_type", "COMPLIANT"),
                 "dispatched_via": method,
@@ -994,14 +1056,22 @@ class LiveStreamSession:
             enable_restricted_area_snap = bool(self.enable_restricted_area)
             roi_snap = list(self.roi_polygons)
 
-        # Đồng bộ nóng ngưỡng tin cậy & thời gian cooldown nếu Safety Rules vừa được cập nhật
+        # Đồng bộ nóng ngưỡng tin cậy nền (hạ theo ngưỡng person/lớp thấp nhất) & cooldown
         if hasattr(detector, "conf"):
-            detector.conf = conf_snap
+            detector.conf = compute_inference_conf(
+                conf_snap,
+                config.PERSON_CONFIDENCE_THRESHOLD,
+            )
         dedup.cooldown_s = cooldown_snap
 
-        # Bước 2a: Detection + Tracking (YOLO + ByteTrack)
+        # Bước 2a: Detection + Tracking (YOLO + ByteTrack) rồi lọc ngưỡng riêng theo lớp
         t_infer_start = time.perf_counter()
-        detections = detector.detect(frame)
+        raw_detections = detector.detect(frame)
+        detections = filter_detections_by_confidence(
+            raw_detections,
+            default_conf=conf_snap,
+            person_conf=config.PERSON_CONFIDENCE_THRESHOLD,
+        )
         t_infer_end = time.perf_counter()
         infer_ms = (t_infer_end - t_infer_start) * 1000.0
 

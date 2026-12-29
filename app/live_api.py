@@ -49,7 +49,7 @@ UPLOAD_META_FILENAME = ".uploads_meta.json"
 _UPLOAD_META_LOCK = threading.Lock()
 UPLOAD_CHUNK_SIZE_BYTES = 1024 * 1024
 JOB_ID_RE = re.compile(r"^[A-Za-z0-9_-]{3,64}$")
-EVIDENCE_FILE_RE = re.compile(r"^[0-9a-f]{12}(?:_ref)?\.jpg$")
+EVIDENCE_FILE_RE = re.compile(r"^[0-9a-f]{12}(?:_ref|_raw)?\.jpg$")
 
 LIVE_SOURCE_MAX_LEN = 2048
 LIVE_MAX_WEBCAM_INDEX = 9

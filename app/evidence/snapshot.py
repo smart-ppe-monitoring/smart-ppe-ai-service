@@ -41,6 +41,7 @@ class EvidenceResult:
     status: str          # "saved" | "error"
     path: str            # đường dẫn local ảnh vi phạm (rỗng nếu lỗi)
     reference_path: str = ""  # đường dẫn local ảnh đối chứng (rỗng nếu không có/lỗi)
+    raw_path: str = ""   # đường dẫn local ảnh gốc sạch không vẽ overlay/bbox (rỗng nếu không có/lỗi)
     error: str = ""      # message lỗi (rỗng nếu saved)
 
 
@@ -98,8 +99,9 @@ def _draw_reference_box(img, bbox, track_id, ref_type="COMPLIANT"):
     cv2.putText(img, label, (x1 + 4, ty), cv2.FONT_HERSHEY_SIMPLEX, scale, text_color, 2)
 
 
-def save_evidence(frame, detections, event, out_dir) -> EvidenceResult:
-    """Lưu frame vi phạm `<out_dir>/<event.event_id>.jpg` và ảnh đối chứng `<event.event_id>_ref.jpg`.
+def save_evidence(frame, detections, event, out_dir, raw_frame=None) -> EvidenceResult:
+    """Lưu frame vi phạm `<out_dir>/<event.event_id>.jpg`, ảnh đối chứng `<event.event_id>_ref.jpg`
+    và ảnh gốc sạch `<event.event_id>_raw.jpg` (nếu truyền `raw_frame`).
 
     Tìm bbox người vi phạm trong detections để tô lớp đỏ mờ; không tìm thấy
     (track mất đúng frame phát event) vẫn lưu ảnh bình thường, chỉ bỏ overlay.
@@ -122,6 +124,18 @@ def save_evidence(frame, detections, event, out_dir) -> EvidenceResult:
             raise ValueError("không encode được JPEG")
         dest = out_path / f"{event_id}.jpg"
         dest.write_bytes(buf.tobytes())
+
+        # Lưu ảnh gốc sạch (không bbox/overlay/ROI) phục vụ tái huấn luyện YOLO
+        raw_dest_str = ""
+        if raw_frame is not None:
+            try:
+                ok_raw, buf_raw = cv2.imencode(".jpg", raw_frame)
+                if ok_raw:
+                    dest_raw = out_path / f"{event_id}_raw.jpg"
+                    dest_raw.write_bytes(buf_raw.tobytes())
+                    raw_dest_str = str(dest_raw)
+            except Exception:
+                pass
 
         # Lưu ảnh đối chứng nếu có trong event
         ref_dest_str = ""
@@ -147,7 +161,9 @@ def save_evidence(frame, detections, event, out_dir) -> EvidenceResult:
                 pass  # Không để lỗi lưu ảnh đối chứng ảnh hưởng tới ảnh vi phạm
 
         return EvidenceResult(event_id=event_id, status="saved",
-                              path=str(dest), reference_path=ref_dest_str, error="")
+                              path=str(dest), reference_path=ref_dest_str,
+                              raw_path=raw_dest_str, error="")
     except Exception as e:
         return EvidenceResult(event_id=event_id, status="error",
-                              path="", reference_path="", error=f"{type(e).__name__}: {e}")
+                              path="", reference_path="", raw_path="",
+                              error=f"{type(e).__name__}: {e}")
