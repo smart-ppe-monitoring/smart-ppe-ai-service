@@ -44,6 +44,9 @@ from app.constants import (
 )
 from app.detection.adapter import PERSON, filter_detections_by_confidence
 from app.detection.detector import Detector, DetectorError, compute_inference_conf
+from app.detection.model_registry import shared_model_registry
+from app.detection.multi_model import AuxiliaryModelSpec, MultiModelPipeline, parse_auxiliary_models_spec
+from app.detection.tracker import PerCameraByteTracker
 from app.association.associator import associate
 from app.rules.catalog import EffectiveRuleConfig, normalize_rule_code, rule_catalog_registry
 from app.rules.engine import default_rule_engine
@@ -145,33 +148,35 @@ def _acquire_detector(model_path: str, conf: float, device: str, imgsz: int) -> 
 
 
 def preload_detector(model_path: Optional[str] = None) -> None:
-    """Nạp trước model YOLO và chạy 1 frame nháp để xóa bỏ độ trễ khởi động lần đầu."""
+    """Nạp trước trọng số YOLO vào SharedModelRegistry và chạy 1 frame nháp để xóa độ trễ khởi động."""
     if _is_mock_detector_cls():
         return
     target_model = model_path or config.YOLO_MODEL_PATH
     try:
-        det, use_lock = _acquire_detector(
-            model_path=target_model,
-            conf=config.CONFIDENCE_THRESHOLD,
+        entry = shared_model_registry.acquire(
+            target_model,
             device=config.DEVICE,
-            imgsz=config.MODEL_IMGSZ,
+            task="detect",
         )
         try:
             dummy = np.zeros((320, 320, 3), dtype=np.uint8)
-            det.detect(dummy)
-            det.reset_tracker()
+            entry.predict(
+                dummy,
+                imgsz=config.MODEL_IMGSZ,
+                conf=config.CONFIDENCE_THRESHOLD,
+                device=entry.device,
+            )
         finally:
-            if use_lock is not None:
-                use_lock.release()
-        logger.info("Preloaded and warmed up YOLO model: %s", target_model)
+            shared_model_registry.release(entry)
+        logger.info("Preloaded and warmed up shared YOLO model: %s", target_model)
     except Exception as e:
         logger.debug("Model preload skipped for %s: %s", target_model, e)
 
 
 def evict_unused_detectors(keep_model_path: Optional[str] = None) -> int:
-    """Giải phóng các Detector đang rảnh trong pool không khớp keep_model_path sau hot-reload."""
+    """Giải phóng các trọng số/Detector đang rảnh không khớp keep_model_path sau hot-reload."""
     keep_norm = _normalize_model_path(keep_model_path) if keep_model_path else ""
-    removed = 0
+    removed = shared_model_registry.evict_idle(keep_model_path=keep_model_path)
     with _DETECTOR_POOL_LOCK:
         kept: List[Tuple[str, Any, threading.Lock]] = []
         for entry_key, det, use_lock in _DETECTOR_POOL:
@@ -340,6 +345,7 @@ class LiveStreamSession:
         trusted_internal_media: bool = False,
         owner_user_id: Optional[str] = None,
         owner_site_id: Optional[str] = None,
+        auxiliary_models: Optional[List[Any]] = None,
     ):
         self.camera_id = _validate_safe_id(camera_id, "camera_id")
         self.source = source
@@ -361,6 +367,25 @@ class LiveStreamSession:
         self.model_capabilities: Optional[Dict[str, Any]] = (
             dict(model_capabilities) if isinstance(model_capabilities, dict) else None
         )
+        raw_aux = (
+            auxiliary_models
+            if auxiliary_models is not None
+            else (
+                (self.model_capabilities or {}).get("auxiliaryModels")
+                or getattr(config, "AI_AUXILIARY_MODELS", "")
+            )
+        )
+        models_root = Path(
+            getattr(config, "MODELS_DIR", Path(__file__).resolve().parent.parent / "models")
+        ).resolve()
+        self.auxiliary_models: List[AuxiliaryModelSpec] = parse_auxiliary_models_spec(
+            raw_aux,
+            models_dir=models_root,
+            strict=bool(raw_aux),
+        )
+        self._per_cam_tracker: Optional[PerCameraByteTracker] = None
+        self._multi_model_pipeline: Optional[MultiModelPipeline] = None
+        self._pending_aux_reload: bool = False
         self.target_fps = max(1.0, min(60.0, float(target_fps)))
         self.ai_fps = max(1.0, min(self.target_fps, float(ai_fps)))
         self.roi_polygons = _validate_roi_polygons(roi_polygons)
@@ -588,6 +613,7 @@ class LiveStreamSession:
         zone_id: Optional[str] = None,
         model_override: Optional[bool] = None,
         model_capabilities: Optional[Dict[str, Any]] = None,
+        auxiliary_models: Optional[List[Any]] = None,
     ) -> set[str]:
         """Cập nhật nóng (hot-update) cấu hình trong khi luồng đang phát.
 
@@ -637,6 +663,29 @@ class LiveStreamSession:
                 self.model_override = bool(model_override)
             if model_capabilities is not None:
                 self.model_capabilities = dict(model_capabilities)
+            models_root = Path(
+                getattr(config, "MODELS_DIR", Path(__file__).resolve().parent.parent / "models")
+            ).resolve()
+            aux_changed = False
+            if auxiliary_models is not None:
+                self.auxiliary_models = parse_auxiliary_models_spec(
+                    auxiliary_models,
+                    models_dir=models_root,
+                    strict=True,
+                )
+                aux_changed = True
+            elif (
+                model_capabilities is not None
+                and isinstance(model_capabilities, dict)
+                and "auxiliaryModels" in model_capabilities
+            ):
+                raw_caps_aux = model_capabilities.get("auxiliaryModels")
+                self.auxiliary_models = parse_auxiliary_models_spec(
+                    raw_caps_aux,
+                    models_dir=models_root,
+                    strict=bool(raw_caps_aux),
+                )
+                aux_changed = True
             if config_version is not None:
                 self.config_version = max(1, int(config_version))
 
@@ -682,9 +731,12 @@ class LiveStreamSession:
 
             changed_codes = _compute_changed_rule_codes(old_rules, self.rule_configs)
 
-        if changed_codes:
+        if changed_codes or aux_changed:
             with self._ai_lock:
-                self._pending_rule_resets.update(changed_codes)
+                if changed_codes:
+                    self._pending_rule_resets.update(changed_codes)
+                if aux_changed:
+                    self._pending_aux_reload = True
                 self._ai_cond.notify()
 
         logger.info(
@@ -716,6 +768,16 @@ class LiveStreamSession:
                 "enable_no_vest": self.enable_no_vest,
                 "enable_restricted_area": self.enable_restricted_area,
                 "enable_scene_cut": self.enable_scene_cut,
+                "auxiliary_models": [
+                    {
+                        "model_path": s.model_path,
+                        "task": s.task,
+                        "model_id": s.model_id,
+                        "conf": s.conf,
+                        "track": s.track,
+                    }
+                    for s in self.auxiliary_models
+                ],
                 "rule_configs": [r.to_summary_dict() for r in self.rule_configs],
             }
 
@@ -1275,18 +1337,32 @@ class LiveStreamSession:
         ppe_specs = default_rule_engine.build_ppe_specs(active_rules)
 
         # Đồng bộ nóng ngưỡng tin cậy nền (hạ theo ngưỡng person/lớp thấp nhất) & per-rule cooldown
-        if hasattr(detector, "conf"):
-            detector.conf = compute_inference_conf(
-                conf_snap,
-                config.PERSON_CONFIDENCE_THRESHOLD,
-                class_conf_map or None,
-            )
+        infer_conf = compute_inference_conf(
+            conf_snap,
+            config.PERSON_CONFIDENCE_THRESHOLD,
+            class_conf_map or None,
+        )
+        if (_is_mock_detector_cls() or not getattr(detector, "shared_weights", False)) and hasattr(detector, "conf"):
+            detector.conf = infer_conf
         dedup.cooldown_s = cooldown_snap
         dedup.cooldown_map = {r.code: r.cooldown_seconds for r in rules_snap}
 
-        # Bước 2a: Detection + Tracking (YOLO + ByteTrack) rồi lọc ngưỡng riêng theo lớp
+        # Bước 2a: Detection + Per-Camera Tracking (không dùng persist=True trên shared weights)
         t_infer_start = time.perf_counter()
-        raw_detections = detector.detect(frame)
+        if self._multi_model_pipeline is not None:
+            raw_detections = self._multi_model_pipeline.run(
+                frame,
+                primary_conf=infer_conf,
+                active_rules=active_rules,
+            )
+        elif not _is_mock_detector_cls() and isinstance(detector, Detector) and self._per_cam_tracker is not None:
+            raw_detections = detector.detect(
+                frame,
+                tracker=self._per_cam_tracker,
+                conf=infer_conf,
+            )
+        else:
+            raw_detections = detector.detect(frame)
         detections = filter_detections_by_confidence(
             raw_detections,
             default_conf=conf_snap,
@@ -1496,6 +1572,32 @@ class LiveStreamSession:
             ):
                 self._telemetry_window_start_t = float(old_start)
 
+    def _reload_auxiliary_pipeline(self, detector: Any) -> None:
+        if self._multi_model_pipeline is not None:
+            try:
+                self._multi_model_pipeline.reset_trackers()
+                self._multi_model_pipeline.close()
+            except Exception:
+                pass
+            self._multi_model_pipeline = None
+
+        with self._lock:
+            aux_specs_snap = list(self.auxiliary_models)
+
+        if not aux_specs_snap or _is_mock_detector_cls():
+            return
+
+        new_pipe = MultiModelPipeline(
+            primary_detector=detector,
+            aux_specs=aux_specs_snap,
+            primary_tracker=self._per_cam_tracker,
+            camera_id=self.camera_id,
+            device=getattr(detector, "device", config.DEVICE),
+            default_imgsz=int(getattr(detector, "imgsz", config.MODEL_IMGSZ)),
+        )
+        new_pipe.load()
+        self._multi_model_pipeline = new_pipe
+
     def _ai_worker_loop(
         self,
         detector: Any,
@@ -1512,6 +1614,7 @@ class LiveStreamSession:
                     and self._pending_ai_item is None
                     and not self._pending_ai_reset
                     and not self._pending_rule_resets
+                    and not self._pending_aux_reload
                 ):
                     self._ai_cond.wait(timeout=0.1)
 
@@ -1519,15 +1622,27 @@ class LiveStreamSession:
                     break
                 do_reset = self._pending_ai_reset
                 self._pending_ai_reset = False
+                do_aux_reload = self._pending_aux_reload
+                self._pending_aux_reload = False
                 selective_resets = set(self._pending_rule_resets)
                 self._pending_rule_resets.clear()
                 item = self._pending_ai_item
                 self._pending_ai_item = None
-                if item is None and self._ai_done:
+                if item is None and not do_aux_reload and self._ai_done:
                     break
+
+            if do_aux_reload:
+                try:
+                    self._reload_auxiliary_pipeline(detector)
+                except Exception as exc:
+                    logger.error("[%s] Failed hot-reloading auxiliary models: %s", self.camera_id, mask_source(str(exc)))
 
             if do_reset:
                 try:
+                    if self._multi_model_pipeline is not None:
+                        self._multi_model_pipeline.reset_trackers()
+                    elif self._per_cam_tracker is not None:
+                        self._per_cam_tracker.reset()
                     detector.reset_tracker()
                 except Exception:
                     pass
@@ -1688,15 +1803,63 @@ class LiveStreamSession:
                     self._stop_requested.wait(delay)
                     continue
 
+                detector: Any = None
                 detector_lock: Optional[threading.Lock] = None
                 try:
-                    detector, detector_lock = _acquire_detector(
-                        model_path=self.model_path,
-                        conf=self.confidence_threshold,
-                        device=config.DEVICE,
-                        imgsz=config.MODEL_IMGSZ,
-                    )
+                    if run_ai_inline:
+                        detector, detector_lock = _acquire_detector(
+                            model_path=self.model_path,
+                            conf=self.confidence_threshold,
+                            device=config.DEVICE,
+                            imgsz=config.MODEL_IMGSZ,
+                        )
+                        self._per_cam_tracker = None
+                        self._multi_model_pipeline = None
+                    else:
+                        detector = Detector(
+                            model_path=self.model_path,
+                            conf=self.confidence_threshold,
+                            device=config.DEVICE,
+                            imgsz=config.MODEL_IMGSZ,
+                            track=False,
+                            shared_weights=True,
+                            camera_id=self.camera_id,
+                        ).load()
+                        self._per_cam_tracker = PerCameraByteTracker(
+                            camera_id=self.camera_id,
+                            frame_rate=int(round(self.ai_fps)),
+                        )
+                        with self._lock:
+                            aux_specs_snap = list(self.auxiliary_models)
+                        if aux_specs_snap:
+                            self._multi_model_pipeline = MultiModelPipeline(
+                                primary_detector=detector,
+                                aux_specs=aux_specs_snap,
+                                primary_tracker=self._per_cam_tracker,
+                                camera_id=self.camera_id,
+                                device=detector.device,
+                                default_imgsz=detector.imgsz,
+                            ).load()
+                        else:
+                            self._multi_model_pipeline = None
                 except DetectorError as e:
+                    if self._multi_model_pipeline is not None:
+                        try:
+                            self._multi_model_pipeline.close()
+                        except Exception:
+                            pass
+                        self._multi_model_pipeline = None
+                    if not run_ai_inline and detector is not None and hasattr(detector, "close"):
+                        try:
+                            detector.close()
+                        except Exception:
+                            pass
+                    if detector_lock is not None:
+                        try:
+                            detector_lock.release()
+                        except Exception:
+                            pass
+                    self._per_cam_tracker = None
                     reader.release()
                     self.status = "error"
                     fatal_error = True
@@ -1815,6 +1978,24 @@ class LiveStreamSession:
                             self._encode_and_publish_frame(frame, fps_window)
                 finally:
                     self._stop_ai_worker()
+                    if self._multi_model_pipeline is not None:
+                        try:
+                            self._multi_model_pipeline.reset_trackers()
+                            self._multi_model_pipeline.close()
+                        except Exception:
+                            pass
+                        self._multi_model_pipeline = None
+                    if self._per_cam_tracker is not None:
+                        try:
+                            self._per_cam_tracker.reset()
+                        except Exception:
+                            pass
+                        self._per_cam_tracker = None
+                    if not run_ai_inline and hasattr(detector, "close"):
+                        try:
+                            detector.close()
+                        except Exception:
+                            pass
                     if detector_lock is not None:
                         try:
                             detector.reset_tracker()
@@ -2140,6 +2321,7 @@ class LiveEngineManager:
         trusted_internal_media: bool = False,
         owner_user_id: Optional[str] = None,
         owner_site_id: Optional[str] = None,
+        auxiliary_models: Optional[List[Any]] = None,
     ) -> LiveStreamSession:
         camera_id = _validate_safe_id(camera_id, "camera_id")
         self.prune_stale_sessions()
@@ -2183,6 +2365,7 @@ class LiveEngineManager:
                         zone_id=zone_id,
                         model_override=model_override,
                         model_capabilities=model_capabilities,
+                        auxiliary_models=auxiliary_models,
                     )
                     if camera_uuid:
                         existing.camera_uuid = _validate_safe_id(camera_uuid, "camera_uuid")
@@ -2251,6 +2434,7 @@ class LiveEngineManager:
             trusted_internal_media=trusted_internal_media,
             owner_user_id=owner_user_id,
             owner_site_id=owner_site_id,
+            auxiliary_models=auxiliary_models,
         )
 
         concurrent_old: Optional[LiveStreamSession] = None

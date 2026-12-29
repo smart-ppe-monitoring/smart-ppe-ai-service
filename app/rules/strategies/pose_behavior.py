@@ -126,6 +126,16 @@ class PoseBehaviorStrategy(RuleStrategy):
             except (TypeError, ValueError):
                 min_aspect = 1.35
 
+            try:
+                min_torso_angle = float(
+                    extra.get(
+                        "fallTorsoAngleMinDeg",
+                        meta.get("fallTorsoAngleMinDeg", 55.0),
+                    )
+                )
+            except (TypeError, ValueError):
+                min_torso_angle = 55.0
+
             m = PERSON_EDGE_MARGIN_PX
             for assoc in ctx.associations:
                 person = ctx.person_map.get(assoc.person_track_id)
@@ -133,6 +143,34 @@ class PoseBehaviorStrategy(RuleStrategy):
                     continue
                 if float(person.confidence) < max(PERSON_CONFIDENCE_THRESHOLD, float(rule.min_confidence)):
                     continue
+
+                # 2a. Tín hiệu keypoints từ model YOLO-Pose phụ (Phase 4)
+                person_extra = getattr(person, "extra", None)
+                pose_info = person_extra.get("pose") if isinstance(person_extra, dict) else None
+                if isinstance(pose_info, dict):
+                    torso_angle = pose_info.get("torso_angle_deg")
+                    is_horiz = bool(pose_info.get("is_horizontal", False))
+                    if (
+                        isinstance(torso_angle, (int, float))
+                        and float(torso_angle) >= min_torso_angle
+                    ) or is_horiz:
+                        result.add_person_violation(
+                            assoc.person_track_id,
+                            rule.code,
+                            ViolationCandidateDetail(
+                                entity_id=assoc.person_track_id,
+                                rule_code=rule.code,
+                                bbox=to_bbox4(assoc.person_bbox),
+                                confidence=float(person.confidence),
+                                extra={
+                                    "torsoAngleDeg": round(float(torso_angle), 2) if isinstance(torso_angle, (int, float)) else None,
+                                    "mode": "pose_keypoints",
+                                },
+                            ),
+                        )
+                        continue
+
+                # 2b. Heuristic tỷ lệ khung hình nằm ngang (fallback khi không có pose keypoints)
                 x1, y1, x2, y2 = assoc.person_bbox
                 w = float(x2 - x1)
                 h = max(1.0, float(y2 - y1))

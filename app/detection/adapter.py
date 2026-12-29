@@ -4,9 +4,9 @@ Mọi model YOLO đều được đưa về Detection(class_name, confidence, bb
 thông qua ánh xạ TÊN lớp — pipeline không phụ thuộc ID số của từng model,
 hỗ trợ cả 3 lớp lõi lẫn danh sách lớp động nạp từ SafetyRuleCatalog & ModelCapability.
 """
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import threading
-from typing import Optional
+from typing import Any, Optional
 
 PERSON = "person"
 HELMET = "helmet"
@@ -32,6 +32,7 @@ class Detection:
     confidence: float
     bbox: tuple  # (x1, y1, x2, y2) pixel, gốc trên-trái
     track_id: Optional[int] = None  # None khi không chạy tracking hoặc đối tượng chưa được gán ID
+    extra: dict[str, Any] = field(default_factory=dict)
 
 
 def _norm(name: str) -> str:
@@ -134,8 +135,11 @@ def filter_detections_by_confidence(
     """
     out: list[Detection] = []
     for d in detections:
+        extra = getattr(d, "extra", None)
         if class_conf_map and d.class_name in class_conf_map:
             min_c = float(class_conf_map[d.class_name])
+        elif isinstance(extra, dict) and extra.get("aux_min_conf") is not None:
+            min_c = float(extra["aux_min_conf"])
         elif d.class_name == PERSON and person_conf is not None:
             min_c = float(person_conf)
         else:

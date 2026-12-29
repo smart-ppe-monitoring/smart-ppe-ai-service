@@ -29,6 +29,7 @@ from app.auth import (
     PERM_PPE_MODEL_READ,
     require_any_permission,
 )
+from app.detection.multi_model import parse_auxiliary_models_spec
 from app.live_engine import (
     MAX_ROI_POINTS,
     MAX_ROI_POLYGONS,
@@ -126,6 +127,7 @@ class LiveStartRequest(BaseModel):
     enable_restricted_area: bool = True
     enable_scene_cut: bool = True
     rule_configs: Optional[List[LiveRuleConfigInput]] = None
+    auxiliary_models: Optional[List[dict[str, Any]]] = None
 
 
 class LiveConfigUpdateRequest(BaseModel):
@@ -144,6 +146,7 @@ class LiveConfigUpdateRequest(BaseModel):
     cooldown_s: Optional[Annotated[float, Field(ge=1.0, le=3600.0, allow_inf_nan=False)]] = None
     confidence_threshold: Optional[Annotated[float, Field(ge=0.05, le=1.0, allow_inf_nan=False)]] = None
     rule_configs: Optional[List[LiveRuleConfigInput]] = None
+    auxiliary_models: Optional[List[dict[str, Any]]] = None
 
 
 def resolve_live_source(
@@ -651,21 +654,35 @@ def create_common_live_router(
             raise HTTPException(404, f"Không tìm thấy phiên phát cho camera {camera_id}")
         _assert_session_access(session, auth, enforce_auth)
         parsed_rule_configs = parse_live_rule_configs_input(req.rule_configs)
-        changed_codes = session.update_config(
-            target_fps=req.target_fps,
-            ai_fps=req.ai_fps,
-            roi_polygons=req.roi_polygons,
-            enable_no_helmet=req.enable_no_helmet,
-            enable_no_vest=req.enable_no_vest,
-            enable_restricted_area=req.enable_restricted_area,
-            enable_scene_cut=req.enable_scene_cut,
-            confirmation_duration_s=req.confirmation_duration_s,
-            confirmation_duration_vest_s=req.confirmation_duration_vest_s,
-            confirmation_duration_restricted_s=req.confirmation_duration_restricted_s,
-            cooldown_s=req.cooldown_s,
-            confidence_threshold=req.confidence_threshold,
-            rule_configs=parsed_rule_configs,
-        )
+        validated_aux = None
+        if req.auxiliary_models is not None:
+            try:
+                validated_aux = parse_auxiliary_models_spec(
+                    req.auxiliary_models,
+                    models_dir=models_dir,
+                    strict=True,
+                )
+            except ValueError as exc:
+                raise HTTPException(400, str(exc)) from exc
+        try:
+            changed_codes = session.update_config(
+                target_fps=req.target_fps,
+                ai_fps=req.ai_fps,
+                roi_polygons=req.roi_polygons,
+                enable_no_helmet=req.enable_no_helmet,
+                enable_no_vest=req.enable_no_vest,
+                enable_restricted_area=req.enable_restricted_area,
+                enable_scene_cut=req.enable_scene_cut,
+                confirmation_duration_s=req.confirmation_duration_s,
+                confirmation_duration_vest_s=req.confirmation_duration_vest_s,
+                confirmation_duration_restricted_s=req.confirmation_duration_restricted_s,
+                cooldown_s=req.cooldown_s,
+                confidence_threshold=req.confidence_threshold,
+                rule_configs=parsed_rule_configs,
+                auxiliary_models=validated_aux,
+            )
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
         return {
             "status": "updated",
             "camera_id": camera_id,

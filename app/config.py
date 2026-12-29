@@ -4,6 +4,7 @@ Never log or expose secret values.
 """
 
 import os
+from pathlib import Path
 from dotenv import load_dotenv
 from app.constants import (
     DEFAULT_CONFIDENCE_THRESHOLD,
@@ -14,7 +15,13 @@ from app.constants import (
     DEFAULT_COMPLIANT_GRACE_PERIOD_S,
     DEFAULT_COOLDOWN_DURATION_S,
     DEFAULT_TELEMETRY_PUSH_INTERVAL_S,
+    DEFAULT_AI_CLUSTER_HEARTBEAT_INTERVAL_S,
+    DEFAULT_AI_CLUSTER_HEARTBEAT_TTL_S,
+    DEFAULT_AI_INFER_QUEUE_MAX_SIZE,
+    DEFAULT_AI_INFER_WAIT_TIMEOUT_S,
+    DEFAULT_AI_MODEL_CACHE_MAX_MODELS,
     MINIO_BUCKET,
+    SHARDING_MODE_AUTO,
     VIOLATION_NO_HELMET,
     VIOLATION_NO_VEST,
 )
@@ -85,6 +92,10 @@ COOLDOWN_DURATION_S: int = int(
 # ─── Model ────────────────────────────────────────────────────────────────────
 YOLO_MODEL_PATH: str = os.getenv("YOLO_MODEL_PATH", "models/yolo11s_joint_phase3.pt")
 MODEL_PATH: str = os.getenv("MODEL_PATH", YOLO_MODEL_PATH)
+MODELS_DIR: str = os.getenv(
+    "MODELS_DIR",
+    str((Path(__file__).resolve().parent.parent / "models").resolve()),
+)
 MODEL_IMGSZ: int = int(os.getenv("MODEL_IMGSZ", "640"))
 DEVICE: str = os.getenv("DEVICE", "")           # empty = auto (mps if available, else cpu)
 
@@ -183,6 +194,45 @@ AI_ALLOWED_HOSTS: list[str] = [
     for h in os.getenv("AI_ALLOWED_HOSTS", "127.0.0.1,localhost,ai-service").split(",")
     if h.strip()
 ]
+
+# ─── Phase 4: Shared VRAM Registry, Multi-Model & Camera Worker Sharding ─────
+AI_MODEL_CACHE_MAX_MODELS: int = max(
+    1,
+    int(os.getenv("AI_MODEL_CACHE_MAX_MODELS", str(DEFAULT_AI_MODEL_CACHE_MAX_MODELS))),
+)
+AI_INFER_QUEUE_MAX_SIZE: int = max(
+    1,
+    int(os.getenv("AI_INFER_QUEUE_MAX_SIZE", str(DEFAULT_AI_INFER_QUEUE_MAX_SIZE))),
+)
+AI_INFER_WAIT_TIMEOUT_S: float = max(
+    0.1,
+    float(os.getenv("AI_INFER_WAIT_TIMEOUT_S", str(DEFAULT_AI_INFER_WAIT_TIMEOUT_S))),
+)
+AI_AUXILIARY_MODELS: str = os.getenv("AI_AUXILIARY_MODELS", "").strip()
+
+AI_SHARDING_MODE: str = (
+    os.getenv("AI_SHARDING_MODE", SHARDING_MODE_AUTO).strip().lower() or SHARDING_MODE_AUTO
+)
+AI_WORKER_ID: str = os.getenv("AI_WORKER_ID", "").strip()
+AI_WORKER_TOTAL: int = max(1, int(os.getenv("AI_WORKER_TOTAL", "1")))
+AI_CLUSTER_STATIC_WORKERS: list[str] = [
+    w.strip()
+    for w in os.getenv("AI_CLUSTER_STATIC_WORKERS", "").split(",")
+    if w.strip()
+]
+AI_CLUSTER_HEARTBEAT_TTL_S: float = max(
+    3.0,
+    float(os.getenv("AI_CLUSTER_HEARTBEAT_TTL_S", str(DEFAULT_AI_CLUSTER_HEARTBEAT_TTL_S))),
+)
+AI_CLUSTER_HEARTBEAT_INTERVAL_S: float = max(
+    1.0,
+    float(os.getenv("AI_CLUSTER_HEARTBEAT_INTERVAL_S", str(DEFAULT_AI_CLUSTER_HEARTBEAT_INTERVAL_S))),
+)
+AI_CLUSTER_LEASE_ENABLED: bool = os.getenv("AI_CLUSTER_LEASE_ENABLED", "true").strip().lower() in (
+    "1",
+    "true",
+    "yes",
+)
 
 
 def resolve_source(source: str):

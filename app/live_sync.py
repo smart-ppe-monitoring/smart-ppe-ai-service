@@ -19,6 +19,7 @@ import time
 from typing import Any, Dict, List, Optional
 
 from app import config
+from app.cluster.sharding import WorkerClusterCoordinator
 from app.constants import EVENT_AI_MODEL_DEPLOYED
 from app.clients.backend_client import (
     SafetyRulesConfig,
@@ -241,6 +242,7 @@ class CameraSyncManager:
         models_dir: Optional[Path] = None,
         enable_reporting_sync: Optional[bool] = None,
         model_poll_interval_s: float = config.AI_MODEL_POLL_INTERVAL_S,
+        cluster_coordinator: Optional[WorkerClusterCoordinator] = None,
     ):
         self.manager = manager
         self.dispatch_enabled = bool(dispatch_enabled)
@@ -293,6 +295,9 @@ class CameraSyncManager:
         self.last_catalog_sync_at: Optional[str] = None
         self.last_catalog_rule_count: int = len(rule_catalog_registry.get_all_rules())
         self._hot_reload_subscriber: Optional[HotReloadSubscriber] = None
+        self.cluster_coordinator: WorkerClusterCoordinator = (
+            cluster_coordinator if cluster_coordinator is not None else WorkerClusterCoordinator()
+        )
         if hasattr(self.manager, "set_telemetry_flush_callback"):
             self.manager.set_telemetry_flush_callback(self.flush_session_telemetry)
 
@@ -345,6 +350,7 @@ class CameraSyncManager:
             "catalog_loaded_from_remote": rule_catalog_registry.loaded_from_remote,
             "catalog_rule_count": self.last_catalog_rule_count,
             "last_catalog_sync_at": self.last_catalog_sync_at,
+            "sharding": self.cluster_coordinator.get_status(owned_cameras_count=self.last_synced_count),
             "hot_reload": (
                 self._hot_reload_subscriber.get_status()
                 if self._hot_reload_subscriber is not None
@@ -353,6 +359,7 @@ class CameraSyncManager:
                     "redis_connected": False,
                     "kafka_enabled": False,
                     "kafka_connected": False,
+                    "kafka_group_id": getattr(config, "AI_HOT_RELOAD_KAFKA_GROUP_ID", "ppe-ai-hot-reload-group"),
                     "events_received": 0,
                     "last_event_at": None,
                     "last_channel": None,
@@ -585,6 +592,8 @@ class CameraSyncManager:
                 on_catalog_updated=self.handle_catalog_updated,
                 on_rules_updated=self.handle_rules_updated,
                 on_model_deployed=self.handle_model_deployed,
+                worker_id=self.cluster_coordinator.worker_id,
+                sharding_active=self.cluster_coordinator.is_sharding_active,
             )
         self._hot_reload_subscriber.start()
 
@@ -965,6 +974,20 @@ class CameraSyncManager:
             except Exception as flush_err:
                 logger.debug("Offline buffer flush skipped: %s", flush_err)
 
+            # 2.5. Cập nhật trạng thái thành viên cụm worker (sharding) và kiểm tra fail-closed
+            if not self.cluster_coordinator.refresh_membership():
+                for sess in self.manager.list_sessions():
+                    if sess.get("managed"):
+                        cid = sess["camera_id"]
+                        logger.warning("[%s] Stopping managed session (cluster coordinator fail-closed)", cid)
+                        self.manager.stop_session(cid)
+                self.last_sync_at = now_iso
+                self.last_sync_ok = False
+                self.last_sync_error = "Cluster coordinator fail-closed (Redis unreachable or lease expired)"
+                self.last_synced_count = 0
+                self.skipped_over_limit = []
+                return self.get_status()
+
             # 3. Lấy danh sách camera ONLINE từ Camera Service (giữ nguyên URL gốc qua M2M)
             active_cams = fetch_internal_active_streams_sync(status="ONLINE")
             if active_cams is None:
@@ -984,14 +1007,23 @@ class CameraSyncManager:
                 desired_map[code] = cam
             self._known_db_camera_codes.update(desired_map.keys())
 
-            # 4. Dừng phiên được quản lý (managed=True) khi không còn ONLINE
-            #    và dừng phiên mồ côi (managed=False) nếu camera DB đã bị xóa
+            owned_desired_map: Dict[str, dict] = {}
+            owned_shard_keys: set[str] = set()
+            for code, cam in desired_map.items():
+                shard_key = str(cam.get("id") or code)
+                if self.cluster_coordinator.owns_camera(shard_key, acquire_lease=True):
+                    owned_desired_map[code] = cam
+                    owned_shard_keys.add(shard_key)
+
+            # 4. Dừng phiên được quản lý (managed=True) khi không còn ONLINE hoặc không thuộc shard này
+            #    TRƯỚC KHI nhả lease Redis để tránh worker khác chiếm lease trước khi phiên cũ dừng hẳn.
             current_sessions = self.manager.list_sessions()
             for sess in current_sessions:
                 cid = sess["camera_id"]
-                if sess.get("managed") and cid not in desired_map:
-                    logger.info("[%s] Stopping managed session (camera no longer active ONLINE)", cid)
+                if sess.get("managed") and cid not in owned_desired_map:
+                    logger.info("[%s] Stopping managed session (camera offline or unassigned from worker shard)", cid)
                     self.manager.stop_session(cid)
+                    self.cluster_coordinator.release_camera_lease(str(sess.get("camera_uuid") or cid))
                     continue
 
                 if (
@@ -1023,6 +1055,8 @@ class CameraSyncManager:
                             self.manager.stop_session(cid)
                             self._known_db_camera_codes.discard(cid)
 
+            self.cluster_coordinator.release_unowned_leases(owned_shard_keys)
+
             # 4b. Nếu max_sessions động vừa bị giảm thấp hơn số phiên đang chạy, cắt bớt phiên managed vượt ngưỡng
             after_cleanup = [
                 s for s in self.manager.list_sessions() if s.get("status") not in ("stopped", "error")
@@ -1033,9 +1067,9 @@ class CameraSyncManager:
                 allowed_managed = max(0, current_limit - unmanaged_active)
                 active_managed = [s for s in after_cleanup if s.get("managed")]
                 if len(active_managed) > allowed_managed:
-                    desired_order = list(desired_map.keys())
+                    desired_order = list(owned_desired_map.keys())
                     rank_map = {code: idx for idx, code in enumerate(desired_order)}
-                    # Giữ ưu tiên theo thứ tự desired_map, dừng các phiên ở cuối
+                    # Giữ ưu tiên theo thứ tự owned_desired_map, dừng các phiên ở cuối
                     active_managed.sort(key=lambda s: rank_map.get(s["camera_id"], 10**6), reverse=True)
                     excess_count = len(active_managed) - allowed_managed
                     for excess_sess in active_managed[:excess_count]:
@@ -1047,10 +1081,10 @@ class CameraSyncManager:
                         )
                         self.manager.stop_session(ecid)
 
-            # 5. Bật hoặc cập nhật cấu hình các camera ONLINE
+            # 5. Bật hoặc cập nhật cấu hình các camera ONLINE thuộc shard của worker này
             started_or_kept = 0
             skipped: List[str] = []
-            for code, cam in desired_map.items():
+            for code, cam in owned_desired_map.items():
                 cfg = cam.get("config") or {}
                 if cfg.get("enabled") is False or cfg.get("processingEnabled") is False:
                     existing = self.manager.get_session(code)
@@ -1280,6 +1314,7 @@ class CameraSyncManager:
         self._telemetry_thread = None
 
     def start_background(self) -> None:
+        self.cluster_coordinator.start_heartbeat()
         if self._thread and self._thread.is_alive():
             return
         self._stop_event.clear()
@@ -1297,3 +1332,5 @@ class CameraSyncManager:
         self._thread = None
         self.stop_telemetry_background()
         self.stop_hot_reload()
+        self.cluster_coordinator.stop_heartbeat()
+        self.cluster_coordinator.deregister()

@@ -42,6 +42,8 @@ from app.clients.backend_client import (
 )
 from app.detection.adapter import filter_detections_by_confidence, set_dynamic_label_aliases
 from app.detection.detector import Detector, DetectorError, compute_inference_conf
+from app.detection.multi_model import MultiModelPipeline, parse_auxiliary_models_spec
+from app.detection.tracker import PerCameraByteTracker
 from app.association.associator import associate
 from app.rules.catalog import EffectiveRuleConfig, normalize_rule_code, rule_catalog_registry
 from app.rules.engine import default_rule_engine
@@ -333,6 +335,8 @@ def run_pipeline(
         logger.error("Failed to open video source: %s", mask_credentials(str(err)))
         return 1
 
+    detector = None
+    multi_pipeline = None
     try:
         infer_conf = compute_inference_conf(conf_threshold, config.PERSON_CONFIDENCE_THRESHOLD, class_conf_map)
         detector = Detector(
@@ -340,8 +344,45 @@ def run_pipeline(
             conf=infer_conf,
             device=config.DEVICE,
             imgsz=config.MODEL_IMGSZ,
+            track=False,
+            camera_id=camera_id,
         ).load()
-    except DetectorError as err:
+        per_cam_tracker = PerCameraByteTracker(
+            camera_id=camera_id,
+            frame_rate=int(round(reader.fps if reader.fps and reader.fps > 0 else 25.0)),
+        )
+        raw_aux_cfg = getattr(config, "AI_AUXILIARY_MODELS", "")
+        models_root = Path(
+            getattr(config, "MODELS_DIR", Path(__file__).resolve().parent.parent / "models")
+        ).resolve()
+        aux_specs = parse_auxiliary_models_spec(
+            raw_aux_cfg,
+            models_dir=models_root,
+            strict=bool(raw_aux_cfg),
+        )
+        multi_pipeline = (
+            MultiModelPipeline(
+                primary_detector=detector,
+                aux_specs=aux_specs,
+                primary_tracker=per_cam_tracker,
+                camera_id=camera_id,
+                device=getattr(detector, "device", config.DEVICE),
+                default_imgsz=getattr(detector, "imgsz", config.MODEL_IMGSZ),
+            ).load()
+            if aux_specs
+            else None
+        )
+    except (DetectorError, ValueError) as err:
+        if multi_pipeline is not None:
+            try:
+                multi_pipeline.close()
+            except Exception:
+                pass
+        if detector is not None and hasattr(detector, "close"):
+            try:
+                detector.close()
+            except Exception:
+                pass
         logger.error("Failed to load YOLO detector: %s", err)
         reader.release()
         return 1
@@ -399,12 +440,25 @@ def run_pipeline(
                     break
                 if cut_detector and cut_detector.check(frame):
                     logger.info("Scene cut detected at frame %d — resetting tracker and confirmation states", num)
+                    if multi_pipeline is not None:
+                        multi_pipeline.reset_trackers()
+                    else:
+                        per_cam_tracker.reset()
                     detector.reset_tracker()
                     confirmation.reset()
                     dedup.on_tracker_reset()
                 n_frames += 1
                 t0 = time.time()
-                raw_detections = detector.detect(frame)
+                if multi_pipeline is not None:
+                    raw_detections = multi_pipeline.run(
+                        frame,
+                        primary_conf=infer_conf,
+                        active_rules=active_rules,
+                    )
+                elif isinstance(Detector, type) and isinstance(detector, Detector):
+                    raw_detections = detector.detect(frame, tracker=per_cam_tracker, conf=infer_conf)
+                else:
+                    raw_detections = detector.detect(frame)
                 detections = filter_detections_by_confidence(
                     raw_detections,
                     default_conf=conf_threshold,
@@ -606,6 +660,16 @@ def run_pipeline(
                     )
 
     finally:
+        if multi_pipeline is not None:
+            try:
+                multi_pipeline.close()
+            except Exception:
+                pass
+        if hasattr(detector, "close"):
+            try:
+                detector.close()
+            except Exception:
+                pass
         if writer:
             writer.release()
             logger.info("Saved annotated video to %s (%d frames)", out_path, n_frames)

@@ -48,6 +48,7 @@ from app.clients.backend_client import (
     resolve_media_video_presigned_url_sync,
     pick_media_video_stream_url,
 )
+from app.detection.multi_model import parse_auxiliary_models_spec
 from app.events import flush_producer
 from app.events.http_publisher import close_http_clients
 from app.live_api import (
@@ -117,6 +118,7 @@ class ProductionLiveStartRequest(BaseModel):
     auto_reconnect: bool = True
     loop_on_eof: bool = True
     rule_configs: Optional[list[LiveRuleConfigInput]] = None
+    auxiliary_models: Optional[list[dict]] = None
 
 
 class RulesReloadRequest(BaseModel):
@@ -252,6 +254,7 @@ def health_check():
         "active_model_version_id": sync_status.get("active_model_version_id"),
         "active_model_version": sync_status.get("active_model_version"),
         "active_model_sync_status": sync_status.get("active_model_sync_status"),
+        "sharding": sync_status.get("sharding"),
         "hot_reload": sync_status.get("hot_reload"),
     }
 
@@ -286,6 +289,7 @@ def get_live_runtime_config(
         "auto_sync_enabled": config.AI_AUTO_SYNC_ENABLED,
         "sync_interval_s": config.AI_CAMERA_SYNC_INTERVAL_S,
         "offline_jobs_supported": False,
+        "sharding": sync_status.get("sharding"),
         "sync": sync_status,
     }
 
@@ -665,6 +669,17 @@ async def start_production_live(
         active_mv_id = camera_sync_manager.loaded_model_version_id
         model_override_flag = False
 
+    validated_aux = None
+    if req.auxiliary_models is not None:
+        try:
+            validated_aux = parse_auxiliary_models_spec(
+                req.auxiliary_models,
+                models_dir=MODELS_DIR,
+                strict=True,
+            )
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
     try:
         session = await asyncio.to_thread(
             live_engine_manager.start_session,
@@ -699,6 +714,7 @@ async def start_production_live(
             managed=managed_flag,
             owner_user_id=auth.user_id,
             owner_site_id=resolved_site_id,
+            auxiliary_models=validated_aux,
         )
         if not managed_flag and req.camera_uuid:
             session._sync_camera_uuid = str(req.camera_uuid)

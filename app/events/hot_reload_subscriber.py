@@ -93,6 +93,8 @@ class HotReloadSubscriber:
         kafka_enabled: Optional[bool] = None,
         redis_endpoint: Optional[tuple[str, int, str]] = None,
         socket_timeout_s: float = 5.0,
+        worker_id: Optional[str] = None,
+        sharding_active: Optional[bool] = None,
     ):
         self._on_catalog_updated = on_catalog_updated
         self._on_rules_updated = on_rules_updated
@@ -109,6 +111,13 @@ class HotReloadSubscriber:
         )
         self._redis_endpoint_override = redis_endpoint
         self._socket_timeout_s = max(0.5, float(socket_timeout_s))
+        self.worker_id = (str(worker_id).strip() if worker_id is not None else str(getattr(config, "AI_WORKER_ID", "") or "").strip())
+        if sharding_active is not None:
+            self.sharding_active = bool(sharding_active)
+        else:
+            mode = str(getattr(config, "AI_SHARDING_MODE", "auto") or "auto").strip().lower()
+            total = int(getattr(config, "AI_WORKER_TOTAL", 1) or 1)
+            self.sharding_active = (mode in ("static", "redis")) or (mode == "auto" and total > 1)
 
         self._stop_event = threading.Event()
         self._redis_thread: Optional[threading.Thread] = None
@@ -121,6 +130,12 @@ class HotReloadSubscriber:
         self._last_channel: Optional[str] = None
         self._last_error: Optional[str] = None
 
+    def resolve_kafka_group_id(self) -> str:
+        base_group = getattr(config, "AI_HOT_RELOAD_KAFKA_GROUP_ID", "ppe-ai-hot-reload-group")
+        if self.sharding_active and self.worker_id:
+            return f"{base_group}-{self.worker_id}"
+        return base_group
+
     def get_status(self) -> dict[str, Any]:
         with self._status_lock:
             return {
@@ -128,6 +143,7 @@ class HotReloadSubscriber:
                 "redis_connected": self._redis_connected,
                 "kafka_enabled": self.kafka_enabled,
                 "kafka_connected": self._kafka_connected,
+                "kafka_group_id": self.resolve_kafka_group_id(),
                 "events_received": self._events_received,
                 "last_event_at": self._last_event_at,
                 "last_channel": self._last_channel,
@@ -254,7 +270,7 @@ class HotReloadSubscriber:
                 from confluent_kafka import Consumer
 
                 broker = getattr(config, "KAFKA_BROKER", "localhost:9092")
-                group_id = getattr(config, "AI_HOT_RELOAD_KAFKA_GROUP_ID", "ppe-ai-hot-reload-group")
+                group_id = self.resolve_kafka_group_id()
                 conf: dict[str, Any] = {
                     "bootstrap.servers": broker,
                     "group.id": group_id,
