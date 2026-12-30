@@ -1,133 +1,92 @@
 # smart-ppe-ai-service
 
-> **AI Edge Engine** — Video Intelligence & PPE Violation Detection  
-> Contract Version: `2.1.0-PPE-STABLE` | Repo: `smart-ppe-monitoring/smart-ppe-ai-service`
+**English** | [Tiếng Việt](./README.vi.md)
+
+Real-time **Computer Vision & Safety Rule Worker** for **Smart PPE Monitoring**, built with **Python**, **FastAPI**, **Ultralytics YOLO11**, and **Isolated ByteTrack**.
+
+> Part of [`smart-ppe-monitoring`](https://github.com/smart-ppe-monitoring). See [ADR-004: Shared-VRAM Multi-Model AI & Isolated ByteTrack](https://github.com/smart-ppe-monitoring/smart-ppe-infra/blob/develop/docs/adr/004-shared-vram-multi-model-ai-and-isolated-bytetrack.md) for architectural rationale.
 
 ---
 
-## 1. Tổng quan
+## Processing Pipeline
 
-Service Python thực hiện toàn bộ pipeline AI:
-`Video ➔ YOLO Detection ➔ ByteTrack ➔ PPE Association ➔ Safety Rules ➔ MinIO Upload ➔ Kafka / HTTP Event`
-
----
-
-## 2. Cấu trúc thư mục
-
+```mermaid
+flowchart LR
+    Src["RTSP / HLS / MinIO / Video"] --> Reader["VideoReader<br/>(SSRF Guard · Mask RTSP)"]
+    Reader --> Models["Shared Model Registry<br/>(YOLO11 · Multi-Model VRAM)"]
+    Models --> Tracker["_IsolatedBYTETracker<br/>(State per cameraId)"]
+    Tracker --> Assoc["Body-Region Associator<br/>(head/face/torso/hands/feet)"]
+    Assoc --> Engine["Strategy Rule Engine<br/>(Temporal Confirm + Dedup)"]
+    Engine --> Evidence["MinIO Private Upload<br/>(ppe-evidences)"]
+    Engine --> Pub["Kafka Producer (partitioned)<br/>+ SQLite Offline Buffer / DLQ"]
+    Hot["Redis / Kafka Hot-Reload"] -.->|"Selective Rule Reset"| Engine
 ```
+
+## Key Capabilities
+
+- **Shared-VRAM & Isolated Tracking:** Decouples `_IsolatedBYTETracker` state per `cameraId` from shared YOLO weight instances, allowing multiple camera streams to share GPU memory without track-ID cross-contamination.
+- **Multi-Model Strategy Engine (`app/rules/strategies/`):**
+  - `PPE_BODY_REGION` — Body-region matching (`head`, `face`, `torso`, `hands`, `feet`, `full_body`) supporting both `ABSENCE` and `PRESENCE` modes and ROI scoping.
+  - `POLYGON_ROI` — Restricted area intrusion and zone occupancy limits.
+  - `STANDALONE_EVENT` — Independent hazards (e.g., smoke/fire).
+  - `POSE_BEHAVIOR` — Behavioral rules (e.g., fall detection).
+- **Dynamic Catalog & Selective Hot-Reload:** Subscribes to `ppe.rules.updated`, `ppe.catalog.updated`, and `ppe.ai_model.deployed` via Redis Pub/Sub and optional Kafka consumer (with HTTP pull fallback). Updates reset confirmation timers strictly for modified rules while preserving active streaks.
+- **Camera Worker Sharding:** Deterministic camera distribution across multiple AI worker replicas with rebalancing on cluster membership changes.
+- **Decoupled Pacing & Live API:** Separates `target_fps` display pacing from `ai_fps` inference sampling with cached overlays; serves live MJPEG streams (`GET /api/live/{camera_id}/stream`) and clean snapshots (`GET /api/live/{camera_id}/snapshot`).
+- **Reliability & Security:** Partitioned Kafka events (`key=cameraId`, `schemaVersion="3.0"`), bounded SQLite offline buffer with per-row DLQ isolation, delta capping on stream reconnects, RTSP credential masking, magic-byte upload checks, non-root Docker execution (`appuser`), and fail-open Redis JWT revocation checks.
+
+---
+
+## Project Structure
+
+```text
 smart-ppe-ai-service/
 ├── app/
-│   ├── constants.py          # Tất cả hằng số — KHÔNG hard-code ở nơi khác
-│   ├── config.py             # Đọc .env — KHÔNG log secret
-│   ├── main.py               # Entry point pipeline
-│   ├── video/                # VI-01: Video reader (file/RTSP)
-│   ├── detection/            # VI-02: YOLO adapter (normalize labels)
-│   ├── tracking/             # VI-03: ByteTrack per-camera
-│   ├── association/          # VI-04: PPE-Person IoU association
-│   ├── rules/                # VI-05/06/07: Safety rules + temporal + dedup
-│   ├── storage/              # VI-08: MinIO evidence upload
-│   ├── clients/              # TASK-A: Backend HTTP client (dynamic config)
-│   ├── events/               # VI-09/10: Kafka + HTTP + Offline buffer
-│   └── schemas/              # Contract Pydantic models (ViolationEvent)
-├── models/                   # .pt model weights (không commit lên Git)
-├── tests/                    # Unit + contract tests
-├── docs/                     # PROJECT_OVERVIEW.md và tài liệu nội bộ
+│   ├── association/      # Body-region PPE-to-person associator
+│   ├── clients/          # Backend HTTP clients (catalog, rules, media internalUrl preference)
+│   ├── detection/        # Shared YOLO adapter & _IsolatedBYTETracker
+│   ├── events/           # Kafka publisher, HTTP fallback, SQLite offline buffer, hot-reload subscriber
+│   ├── evidence/         # Snapshot rendering & MinIO upload
+│   ├── rules/            # Dynamic catalog, schedules, confirmation, deduplication & strategies/
+│   ├── schemas/          # Pydantic ViolationEvent contracts
+│   ├── video/            # VideoReader, scene-cut detector & visualizer
+│   ├── auth.py           # Offline RS256 JWKS verification + Redis revocation check
+│   ├── live_engine.py    # Real-time streaming session manager
+│   ├── live_sync.py      # Site/camera sync & sharding coordination
+│   └── server.py         # FastAPI endpoints
+├── models/               # Model weights (.pt / .onnx — excluded from Git)
+├── tests/                # Unit, strategy, hot-reload, multi-model & security regression tests
 ├── requirements.txt
-├── .env.example
+├── requirements-dev.txt
 ├── Dockerfile
-└── README.md
+└── .env.example
 ```
 
 ---
 
-## 3. Thiết lập môi trường
+## Local Setup & Verification
 
 ```bash
-# Tạo virtual environment
 python -m venv venv
-source venv/bin/activate        # Windows: venv\Scripts\activate
+# Linux/macOS: source venv/bin/activate
+# Windows:     venv\Scripts\activate
 
-# Cài thư viện
-pip install -r requirements.txt
-
-# Cấu hình môi trường
+pip install -r requirements.txt -r requirements-dev.txt
 cp .env.example .env
-# Sửa .env: điền MINIO_SECRET_KEY và các giá trị cụ thể
+
+# Run API server
+uvicorn app.server:app --host 0.0.0.0 --port 8000
+
+# Static type checking & automated tests
+python -m mypy app --ignore-missing-imports
+python -m pytest -q
 ```
 
 ---
 
-## 4. Chạy pipeline
+## Related Documentation
 
-```bash
-python -m app.main
-```
-
----
-
-## 5. Chạy tests
-
-```bash
-pytest tests/ -v
-pytest tests/test_contract.py -v   # Chỉ chạy contract tests
-pytest tests/test_constants.py -v  # Chỉ chạy constant tests
-```
-
----
-
-## 6. Integration với Backend
-
-### Kafka
-```bash
-# Kiểm tra event đã vào topic
-kcat -b localhost:9092 -t ppe.violation.detected -C -o beginning -e
-```
-
-### HTTP (Sync mode)
-```bash
-curl -X POST http://localhost:8893/api/v1/integration/ai-vision/events?sync=true \
-  -H "Content-Type: application/json" \
-  -d '{
-    "cameraCode": "CAM-GATE-01",
-    "timestamp": "2026-10-13T08:30:00.000Z",
-    "evidence": {
-      "snapshotUrl": "http://localhost:9000/ppe-evidences/evidences/SITE-01/CAM-GATE-01/1234567890_track12.jpg",
-      "frameResolution": { "width": 1920, "height": 1080 }
-    },
-    "detections": [
-      { "class": "PERSON", "confidence": 0.96, "box": { "x": 420, "y": 180, "width": 240, "height": 620 }, "trackId": 12 }
-    ],
-    "violations": [
-      { "violationType": "NO_HELMET", "severity": "HIGH", "confidence": 0.94, "description": "Không đội mũ bảo hộ", "box": { "x": 470, "y": 180, "width": 110, "height": 95 } }
-    ]
-  }'
-```
-
-**Expected response:**
-```json
-{
-  "success": true,
-  "data": {
-    "eventId": "...",
-    "incidentId": "...",
-    "status": "INCIDENT_CREATED"
-  }
-}
-```
-
----
-
-## 7. Hằng số & cấu hình động
-
-- Mọi magic string phải dùng từ [`app/constants.py`](app/constants.py)
-- Giá trị `confirmationDuration`, `cooldownDuration`, `confidenceThreshold` được lấy động từ:
-  - `GET /api/v1/safety-rules/system-default`
-  - Fallback: giá trị trong `constants.py`
-
----
-
-## 8. Changelog
-
-| Phiên bản | Ngày | Mô tả |
-|-----------|------|-------|
-| `2.1.0-PPE-STABLE` | 2026-10-13 | Cấu trúc repo chuẩn hóa theo Integration Contract; thêm `constants.py`, `backend_client.py`, Pydantic schema, offline buffer SQLite |
+- [Infrastructure & Deployment (`smart-ppe-infra`)](https://github.com/smart-ppe-monitoring/smart-ppe-infra)
+- [ADR-003: Data-Driven Safety Rule Catalog](https://github.com/smart-ppe-monitoring/smart-ppe-infra/blob/develop/docs/adr/003-data-driven-safety-rule-catalog-and-inheritance.md)
+- [ADR-004: Shared-VRAM Multi-Model AI & Isolated ByteTrack](https://github.com/smart-ppe-monitoring/smart-ppe-infra/blob/develop/docs/adr/004-shared-vram-multi-model-ai-and-isolated-bytetrack.md)
+- [ADR-005: Defense-in-Depth Security Hardening](https://github.com/smart-ppe-monitoring/smart-ppe-infra/blob/develop/docs/adr/005-defense-in-depth-security-hardening.md)
