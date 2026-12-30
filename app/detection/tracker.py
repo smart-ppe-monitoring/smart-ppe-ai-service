@@ -133,6 +133,14 @@ class PerCameraByteTracker:
         self._strack_cls = _CameraSTrack
 
         class _IsolatedBYTETracker(BYTETracker):
+            def __init__(self, args: Any, frame_rate: int = 30) -> None:
+                base_init: Any = super().__init__
+                try:
+                    base_init(args, frame_rate=frame_rate)
+                except TypeError:
+                    base_init(args)
+                    self.max_time_lost = int(frame_rate / 30.0 * args.track_buffer)
+
             def init_track(self, results, img: np.ndarray | None = None) -> list[STrack]:
                 if len(results) == 0:
                     return []
