@@ -132,14 +132,23 @@ class PerCameraByteTracker:
 
         self._strack_cls = _CameraSTrack
 
+        class _OwnerIdIterator:
+            def __iter__(self) -> "_OwnerIdIterator":
+                return self
+
+            def __next__(self) -> int:
+                return owner._alloc_track_id()
+
         class _IsolatedBYTETracker(BYTETracker):
             def __init__(self, args: Any, frame_rate: int = 30) -> None:
+                self._ids: Any = _OwnerIdIterator()
                 base_init: Any = super().__init__
                 try:
                     base_init(args, frame_rate=frame_rate)
                 except TypeError:
                     base_init(args)
                     self.max_time_lost = int(frame_rate / 30.0 * args.track_buffer)
+                self._ids = _OwnerIdIterator()
 
             def init_track(self, results, img: np.ndarray | None = None) -> list[STrack]:
                 if len(results) == 0:
@@ -148,9 +157,8 @@ class PerCameraByteTracker:
                 bboxes = np.concatenate([bboxes, np.arange(len(bboxes)).reshape(-1, 1)], axis=-1)
                 return [owner._strack_cls(xywh, s, c) for (xywh, s, c) in zip(bboxes, results.conf, results.cls)]
 
-            @staticmethod
-            def reset_id() -> None:
-                return None
+            def reset_id(self) -> None:  # type: ignore[override]
+                self._ids = _OwnerIdIterator()
 
             def reset(self) -> None:
                 self.tracked_stracks = []
@@ -159,6 +167,7 @@ class PerCameraByteTracker:
                 self.frame_id = 0
                 self.kalman_filter = self.get_kalmanfilter()
                 owner._reset_id_counter()
+                self._ids = _OwnerIdIterator()
 
         self._tracker = _IsolatedBYTETracker(args=self._args, frame_rate=self._frame_rate)
         self._class_to_id: dict[str, int] = {}
