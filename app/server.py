@@ -77,6 +77,19 @@ from app.live_engine import (
     live_engine_manager,
     preload_detector,
 )
+from app.observability import (
+    ai_active_camera_sessions,
+    ai_http_request_duration_seconds,
+    ai_http_requests_total,
+    configure_structured_logging,
+    generate_trace_id,
+    is_valid_trace_id,
+    render_metrics,
+    reset_trace_id,
+    set_trace_id,
+    verify_metrics_token,
+)
+import time
 from app.live_sync import CameraSyncManager, _extract_roi_polygons_from_config, _resolve_safe_local_model_path
 
 logger = logging.getLogger("ai_server")
@@ -173,6 +186,7 @@ def _startup_sync_and_prewarm() -> None:
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    configure_structured_logging("ai-service")
     if not os.getenv("PYTEST_CURRENT_TEST"):
         threading.Thread(
             target=_startup_sync_and_prewarm,
@@ -214,8 +228,43 @@ app.add_middleware(
 
 
 @app.middleware("http")
+async def trace_and_metrics_middleware(request: Request, call_next):
+    incoming = (
+        request.headers.get("x-trace-id")
+        or request.headers.get("x-request-id")
+        or ""
+    ).strip()
+    trace_id = incoming if is_valid_trace_id(incoming) else generate_trace_id()
+    token = set_trace_id(trace_id)
+    start = time.perf_counter()
+    status_code = 500
+    try:
+        response = await call_next(request)
+        status_code = response.status_code
+        response.headers["X-Trace-Id"] = trace_id
+        response.headers["X-Request-Id"] = trace_id
+        return response
+    finally:
+        if request.url.path != "/metrics":
+            route_obj = request.scope.get("route")
+            route_label = getattr(route_obj, "path", None) or request.url.path
+            elapsed = time.perf_counter() - start
+            ai_http_requests_total.labels(
+                method=request.method.upper(),
+                route=route_label,
+                status_code=str(status_code),
+            ).inc()
+            ai_http_request_duration_seconds.labels(
+                method=request.method.upper(),
+                route=route_label,
+                status_code=str(status_code),
+            ).observe(elapsed)
+        reset_trace_id(token)
+
+
+@app.middleware("http")
 async def verify_gateway_secret_middleware(request: Request, call_next):
-    if request.url.path == "/health" or _extract_internal_token(request) is not None:
+    if request.url.path in ("/health", "/metrics") or _extract_internal_token(request) is not None:
         return await call_next(request)
 
     expected_secret = (getattr(config, "GATEWAY_INTERNAL_SECRET", "") or "").strip()
@@ -234,6 +283,23 @@ async def verify_gateway_secret_middleware(request: Request, call_next):
                 content={"detail": "Cấu hình bảo mật API Gateway chưa sẵn sàng"},
             )
     return await call_next(request)
+
+
+@app.get("/metrics", include_in_schema=False)
+def prometheus_metrics(request: Request):
+    if not verify_metrics_token(
+        request.headers.get("authorization"),
+        request.headers.get("x-metrics-token"),
+    ):
+        return JSONResponse(status_code=403, content={"detail": "Forbidden"})
+    try:
+        sessions = live_engine_manager.list_sessions()
+        active = sum(1 for s in sessions if s.get("status") not in ("stopped", "error"))
+        ai_active_camera_sessions.set(active)
+    except Exception:
+        pass
+    data, content_type = render_metrics()
+    return Response(content=data, media_type=content_type, headers={"Cache-Control": "no-store"})
 
 
 @app.get("/health", tags=["Health"], summary="Healthcheck của AI Production Server")

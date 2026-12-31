@@ -59,6 +59,12 @@ from app.video.video_reader import VideoReader, VideoSourceError, is_youtube_url
 from app.video.visualizer import draw_detections, draw_roi_polygons
 from app.main import _build_violation_event
 from app.events import dispatch_event
+from app.observability import (
+    ai_inference_duration_seconds,
+    generate_trace_id,
+    reset_trace_id,
+    set_trace_id,
+)
 
 logger = logging.getLogger("live_engine")
 
@@ -1226,9 +1232,11 @@ class LiveStreamSession:
             logger.error("[%s] Error in background evidence dispatch: %s", self.camera_id, mask_source(str(e)))
 
     def _run_evidence_task(self, *args, **kwargs) -> None:
+        trace_token = set_trace_id(generate_trace_id())
         try:
             self._dispatch_evidence_async(*args, **kwargs)
         finally:
+            reset_trace_id(trace_token)
             try:
                 self._evidence_semaphore.release()
             except ValueError:
@@ -1371,6 +1379,9 @@ class LiveStreamSession:
         )
         t_infer_end = time.perf_counter()
         infer_ms = (t_infer_end - t_infer_start) * 1000.0
+        ai_inference_duration_seconds.labels(
+            model_role="multi_model" if self._multi_model_pipeline is not None else "primary"
+        ).observe(t_infer_end - t_infer_start)
 
         # Bước 2b: Ổn định track_id & PPE Association (động theo vùng cơ thể) & Strategy RuleEngine
         t_rule_start = time.perf_counter()

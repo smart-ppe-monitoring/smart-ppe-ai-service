@@ -26,6 +26,7 @@ from app.constants import (
     DEFAULT_COOLDOWN_DURATION_S,
 )
 from app.rules.catalog import EffectiveRuleConfig, rule_catalog_registry
+from app.observability import build_trace_headers
 
 logger = logging.getLogger(__name__)
 
@@ -45,7 +46,7 @@ def _get_internal_m2m_headers() -> dict[str, str]:
     gw_secret = getattr(config, "GATEWAY_INTERNAL_SECRET", "")
     if gw_secret:
         headers["x-gateway-secret"] = gw_secret
-    return headers
+    return build_trace_headers(headers)
 
 
 class SafetyRulesConfig:

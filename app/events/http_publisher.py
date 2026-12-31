@@ -10,6 +10,10 @@ import httpx
 from app import config
 from app.constants import HTTP_EVENTS_ENDPOINT, HTTP_BATCH_ENDPOINT, OFFLINE_BUFFER_BATCH_SIZE
 from app.schemas.violation_event import ViolationEvent
+from app.observability import (
+    ai_violations_emitted_total,
+    build_trace_headers,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -19,7 +23,7 @@ _sync_client: httpx.Client | None = None
 _async_client: httpx.AsyncClient | None = None
 
 
-def _build_internal_headers() -> dict[str, str]:
+def _build_internal_headers(trace_id: str | None = None) -> dict[str, str]:
     headers: dict[str, str] = {}
     token = getattr(config, "INTERNAL_SERVICE_TOKEN", "")
     if token:
@@ -28,7 +32,7 @@ def _build_internal_headers() -> dict[str, str]:
     gw_secret = getattr(config, "GATEWAY_INTERNAL_SECRET", "")
     if gw_secret:
         headers["x-gateway-secret"] = gw_secret
-    return headers
+    return build_trace_headers(headers, trace_id=trace_id)
 
 
 def get_sync_client() -> httpx.Client:
@@ -74,8 +78,13 @@ async def publish_event(event: ViolationEvent, sync: bool = False) -> dict:
     payload = event.model_dump(by_alias=True)
 
     client = get_async_client()
-    resp = await client.post(url, json=payload, params=params, headers=_build_internal_headers())
-    resp.raise_for_status()
+    try:
+        resp = await client.post(url, json=payload, params=params, headers=_build_internal_headers())
+        resp.raise_for_status()
+        ai_violations_emitted_total.labels(transport="http", status="success").inc()
+    except Exception:
+        ai_violations_emitted_total.labels(transport="http", status="error").inc()
+        raise
     logger.info("HTTP event published — status %d", resp.status_code)
     return resp.json()
 
@@ -90,8 +99,13 @@ def publish_event_sync(event: ViolationEvent, sync: bool = False) -> dict:
     payload = event.model_dump(by_alias=True)
 
     client = get_sync_client()
-    resp = client.post(url, json=payload, params=params, headers=_build_internal_headers())
-    resp.raise_for_status()
+    try:
+        resp = client.post(url, json=payload, params=params, headers=_build_internal_headers())
+        resp.raise_for_status()
+        ai_violations_emitted_total.labels(transport="http", status="success").inc()
+    except Exception:
+        ai_violations_emitted_total.labels(transport="http", status="error").inc()
+        raise
     logger.info("HTTP event published (sync) — status %d", resp.status_code)
     return resp.json()
 
