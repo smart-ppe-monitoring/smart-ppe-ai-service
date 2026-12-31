@@ -6,6 +6,7 @@ Payload phải validate qua ViolationEvent schema trước khi publish.
 import json
 import logging
 import threading
+from typing import List, Optional, Tuple, Union
 from confluent_kafka import Producer
 from app import config
 from app.constants import KAFKA_TOPIC_VIOLATION, KAFKA_PRODUCER_ID, SCHEMA_VERSION
@@ -107,7 +108,7 @@ def publish_violation(event: ViolationEvent, trace_id: str | None = None) -> Non
         or validated.siteId
         or "default"
     ).encode("utf-8")
-    headers = [
+    headers: List[Tuple[str, Optional[Union[str, bytes]]]] = [
         ("x-trace-id", resolved_trace_id.encode("utf-8")),
         ("x-request-id", resolved_trace_id.encode("utf-8")),
     ]

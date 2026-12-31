@@ -39,6 +39,7 @@ class Evidence(BaseModel):
     checksum: Optional[str] = None
     referenceChecksum: Optional[str] = None
     rawChecksum: Optional[str] = None
+    rawFileSize: Optional[int] = None
     frameResolution: FrameResolution = Field(default_factory=FrameResolution)
 
     @model_serializer(mode="wrap")
@@ -53,6 +54,7 @@ class Evidence(BaseModel):
                 "checksum",
                 "referenceChecksum",
                 "rawChecksum",
+                "rawFileSize",
             ):
                 if res.get(opt_key) is None:
                     res.pop(opt_key, None)

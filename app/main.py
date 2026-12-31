@@ -8,6 +8,7 @@ Video/RTSP -> Detection (YOLO) -> Tracking (ByteTrack) -> Association (PPE-Perso
 """
 
 import argparse
+import hashlib
 import asyncio
 from datetime import datetime, timezone
 import logging
@@ -110,6 +111,7 @@ def _build_violation_event(
     raw_snapshot_url: Optional[str] = None,
     raw_object_key: Optional[str] = None,
     raw_checksum: Optional[str] = None,
+    raw_file_size: Optional[int] = None,
     cooldown_s: Optional[float] = None,
     model_version_id: Optional[str] = None,
     zone_id: Optional[str] = None,
@@ -229,6 +231,7 @@ def _build_violation_event(
             checksum=checksum,
             referenceChecksum=reference_checksum,
             rawChecksum=raw_checksum,
+            rawFileSize=raw_file_size,
             frameResolution=FrameResolution(width=frame_w, height=frame_h),
         ),
         detections=schema_detections,
@@ -571,11 +574,15 @@ def run_pipeline(
 
                     # 2c. Upload clean raw snapshot to MinIO if available (for future YOLO retraining)
                     raw_path = getattr(evidence_res, "raw_path", "")
+                    raw_checksum = None
+                    raw_file_size = None
                     if evidence_res.status == "saved" and raw_path:
                         try:
                             from app.storage.minio_client import upload_snapshot
                             with open(raw_path, "rb") as f:
                                 raw_bytes = f.read()
+                            raw_file_size = len(raw_bytes)
+                            raw_checksum = hashlib.sha256(raw_bytes).hexdigest()
                             raw_snapshot_url = upload_snapshot(
                                 image_bytes=raw_bytes,
                                 site_code=effective_site,
@@ -615,6 +622,8 @@ def run_pipeline(
                         snapshot_url=snapshot_url,
                         reference_snapshot_url=reference_snapshot_url,
                         raw_snapshot_url=raw_snapshot_url,
+                        raw_checksum=raw_checksum,
+                        raw_file_size=raw_file_size,
                         all_detections=detections,
                         model_name=model_name,
                         event_id=ev.event_id,

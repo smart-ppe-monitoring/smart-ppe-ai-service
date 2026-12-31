@@ -1054,6 +1054,7 @@ class LiveStreamSession:
             snap_checksum = None
             ref_checksum = None
             raw_checksum = None
+            raw_file_size = None
             if evidence_res.status == "saved" and evidence_res.path:
                 try:
                     from app.storage.minio_client import upload_snapshot
@@ -1114,6 +1115,7 @@ class LiveStreamSession:
                     from app.storage.minio_client import upload_snapshot
                     with open(raw_path, "rb") as f:
                         raw_bytes = f.read()
+                    raw_file_size = len(raw_bytes)
                     raw_checksum = hashlib.sha256(raw_bytes).hexdigest()
                     try:
                         minio_raw_url = upload_snapshot(
@@ -1204,6 +1206,7 @@ class LiveStreamSession:
                 checksum=snap_checksum,
                 reference_checksum=ref_checksum,
                 raw_checksum=raw_checksum,
+                raw_file_size=raw_file_size,
                 cooldown_s=effective_cooldown_s,
                 model_version_id=mv_id_snap,
                 zone_id=zone_id_snap,
